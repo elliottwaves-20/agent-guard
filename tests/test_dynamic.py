@@ -423,6 +423,36 @@ class RunTests(unittest.TestCase):
         self.assertIn(floor, script)
         self.assertLess(script.index("runsc --version"), script.index('exec "$@"'))
 
+    @unittest.skipUnless(__import__("shutil").which("sh") and __import__("shutil").which("sort"),
+                         "needs a POSIX sh with sort")
+    def test_prep_script_refuses_unreadable_runsc_versions(self):
+        # The real script in a real sh; only `runsc` is a stand-in, because the
+        # real one cannot print an unreadable version (the real runsc run is in
+        # test_dynamic_image). sort -V alone ranks text after numbers.
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = Path(tmp)
+            runsc = bindir / "runsc"
+            script = dyn.sandbox_prep_script({}, runsc_floor="20261116.0")
+            for line, passes in (("runsc version release-20261116.0", True),
+                                 ("runsc version release-20270101.3", True),
+                                 ("runsc version release-20261115.0", False),
+                                 ("runsc version release-abc", False),
+                                 ("runsc version release-nightly", False),
+                                 ("runsc version release-x20261001.0", False),
+                                 ("runsc version release-20261116.0-rc1", False),
+                                 ("runsc version release-20261116..0", False),
+                                 ("runsc version", False)):
+                with self.subTest(line=line):
+                    runsc.write_text(f"#!/bin/sh\necho '{line}'\n", encoding="utf-8", newline="\n")
+                    runsc.chmod(0o755)
+                    env = {**os.environ, "PATH": str(bindir) + os.pathsep + os.environ["PATH"]}
+                    done = subprocess.run(["sh", "-c", script, "sh", "echo", "reached"],
+                                          capture_output=True, text=True, env=env, timeout=60)
+                    self.assertEqual("reached" in done.stdout, passes, done.stderr)
+                    if not passes:
+                        self.assertEqual(done.returncode, 3, done.stderr)
+                        self.assertIn("20261116.0", done.stderr)
+
     def test_run_refuses_a_gvisor_pin_below_the_floor(self):
         buf = io.StringIO()
         with patch.object(dyn, "GVISOR_VERSION", "20260216.0"),                 patch.object(dyn, "build_analysis_image",

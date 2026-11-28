@@ -271,6 +271,22 @@ class SkillSpectorWrapperTests(unittest.TestCase):
             self._write_report(report)
             self.assertEqual(module.verdict_skillspector(report, 0), 0)
 
+    def test_verdict_refuses_a_scanner_below_its_floor_on_every_path(self):
+        # llm_scan.py calls verdict_skillspector directly, so the floor must hold
+        # there too, not only in run_skillspector.
+        module = importlib.import_module("_skillspector")
+        for version in ("2.0.0", "2.13.6", None, "unknown"):
+            for kwargs in ({}, {"llm_confirmed": True}):
+                with self.subTest(version=version, **kwargs), \
+                        tempfile.TemporaryDirectory() as d:
+                    report = Path(d) / "report.json"
+                    self._write_report(report, metadata={"skillspector_version": version})
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        self.assertEqual(module.verdict_skillspector(report, 0, **kwargs), 2)
+                    self.assertIn("NO VERDICT", out.getvalue())
+                    self.assertIn("skillspector", out.getvalue())
+
     UNRESOLVED_REFERENCE = {
         "outcome": "partial", "phase": "reference_resolution",
         "reason_code": "reference_missing", "fatal": False,
@@ -641,7 +657,9 @@ class SkillSpectorWrapperTests(unittest.TestCase):
             scan_mcp.CISCO_LLM_KEY = ""
             scan_mcp.run_cisco = lambda cmd, label, env=None: calls.append(cmd) or 0
 
-            self.assertEqual(scan_mcp.run_remote("https://api.example.com/mcp"), 0)
+            # argv only; the installed-commit gate has its own tests (test_cisco_install).
+            with patch.object(scan_mcp, "cisco_install_problem", return_value=None):
+                self.assertEqual(scan_mcp.run_remote("https://api.example.com/mcp"), 0)
         finally:
             scan_mcp.MCP_SCANNER = original_scanner
             scan_mcp.CISCO_LLM_KEY = original_key
@@ -672,7 +690,9 @@ class SkillSpectorWrapperTests(unittest.TestCase):
 
             scan_mcp.run_cisco = fake_run_cisco
 
-            self.assertEqual(scan_mcp.run_remote("https://api.example.com/mcp"), 0)
+            # argv and env only; the installed-commit gate has its own tests.
+            with patch.object(scan_mcp, "cisco_install_problem", return_value=None):
+                self.assertEqual(scan_mcp.run_remote("https://api.example.com/mcp"), 0)
         finally:
             scan_mcp.MCP_SCANNER = original_scanner
             scan_mcp.CISCO_LLM_KEY = original_key

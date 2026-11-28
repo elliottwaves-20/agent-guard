@@ -751,6 +751,13 @@ def verdict_skillspector(report_path: Path, code: int, runtime_hint: bool = Fals
                    or not isinstance(item.get("location", {}), dict) for item in issues)):
         print("[BLOCK] NO VERDICT -- invalid SkillSpector report structure.")
         return 2
+    # run_skillspector checks the floor early; llm_scan campaigns come here
+    # directly, so the verdict itself refuses a scanner below its floor too.
+    refused = _pins.below_floor("skillspector", meta.get("skillspector_version"))
+    if refused:
+        print(f"[BLOCK] NO VERDICT -- {_console_text(refused)}. Re-run the setup "
+              "to install the pinned SkillSpector.")
+        return 2
     score = ra.get("score")
     severity = str(ra.get("severity") or "").upper()
     rec = str(ra.get("recommendation") or "").upper()

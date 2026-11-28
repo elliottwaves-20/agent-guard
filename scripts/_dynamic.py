@@ -320,9 +320,12 @@ def sandbox_prep_script(images=None, tag: str = SANDBOX_TAG, runsc_floor: str | 
     _pins.version_tuple(floor)  # only a numeric floor reaches the shell
     lines = ["set -eu",
              "v=$(runsc --version | sed -n 's/^runsc version release-//p')",
+             # Only digits and single dots count as readable, as in
+             # _pins.version_tuple: sort -V would rank any text after numbers.
+             'case "$v" in ""|*[!0-9.]*|.*|*.|*..*) v_ok=0 ;; *) v_ok=1 ;; esac',
              # sort -V -C succeeds only when floor <= v (already in version order).
-             f'if [ -z "$v" ] || ! {{ echo {floor}; echo "$v"; }} | sort -V -C; then',
-             f'  echo "agent-guard: runsc ${{v:-unknown}} is below the required {floor}" >&2; exit 3',
+             f'if [ "$v_ok" != 1 ] || ! {{ echo {floor}; echo "$v"; }} | sort -V -C; then',
+             f'  echo "agent-guard: runsc ${{v:-unknown}} is unreadable or below the required {floor}" >&2; exit 3',
              "fi"]
     for image, digest in images.items():
         ref = f"{SANDBOX_REGISTRY}/{image}"

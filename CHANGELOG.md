@@ -9,11 +9,16 @@
   (VULN-16995). A version below its floor, or one that cannot be read, ends the
   scan with NO VERDICT instead of running an older tool. This is checked at run
   time: the dynamic analysis reads `runsc --version` inside the analysis image
-  before `analyze` starts, SkillSpector scans read the version from the report,
-  and the `skills` CLI pin is checked before verification, even when a cached
-  verification exists. The Cisco mcp-scanner keeps package version 4.8.7 across
-  commits, so its floor is a commit, checked against GitHub by the integration
-  tests. Tests now fail when a pin drops below its floor.
+  before `analyze` starts (only digits and dots count as readable), every
+  SkillSpector verdict reads the version from the report (also budgeted
+  campaign scans with `llm_scan.py`), and the `skills` CLI pin is checked
+  before verification, even when a cached verification exists. The Cisco
+  mcp-scanner keeps package version 4.8.7 across commits, so its floor is a
+  commit: remote and sandbox scans read the installed commit from the uv tool
+  environment (`direct_url.json`) and give NO VERDICT unless the `mcp-scanner`
+  on PATH belongs to that environment and is the pinned commit; the
+  integration tests check on GitHub that the pin is not older than the floor.
+  Tests now fail when a pin drops below its floor.
 - A skills lock entry that names the extracted archive path but not
   `sourceType: "local"` is now covered by its own test.
 

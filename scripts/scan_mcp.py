@@ -381,6 +381,74 @@ def need_mcp_scanner():
     if MCP_SCANNER is None:
         die("cisco-ai-mcp-scanner (mcp-scanner) not found on PATH -- needed for "
             "--sandbox / remote runtime scans. Run setup.sh / setup.ps1 first.")
+    problem = cisco_install_problem(MCP_SCANNER, cisco_tool_root())
+    if problem:
+        print("\n" + "=" * 60)
+        print(f"[BLOCK] NO VERDICT -- {problem}. Re-run the setup to install the "
+              "pinned Cisco mcp-scanner.")
+        sys.exit(2)
+
+
+CISCO_TOOL = "cisco-ai-mcp-scanner"
+
+
+def cisco_tool_root() -> Path | None:
+    """The uv tool environment of the Cisco scanner, or None when uv cannot say."""
+    uv = _exe.which("uv")
+    if uv is None:
+        return None
+    try:
+        tool_dir = subprocess.run([uv, "tool", "dir"], capture_output=True, text=True,
+                                  timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if tool_dir.returncode != 0 or not tool_dir.stdout.strip():
+        return None
+    return Path(tool_dir.stdout.strip()) / CISCO_TOOL
+
+
+def _same_file(a, b) -> bool:
+    try:
+        return os.path.normcase(str(Path(a).resolve())) == os.path.normcase(str(Path(b).resolve()))
+    except OSError:
+        return False
+
+
+def cisco_install_problem(scanner, root) -> str | None:
+    """None when `scanner` is the entry point of the uv tool environment `root`
+    and that environment holds the pinned commit; else why not (fail closed).
+
+    The package version stays 4.8.7 across commits, so the floor is a commit.
+    Telling whether another commit is newer than the floor needs the GitHub
+    history, so at run time only the pinned commit is accepted; tests/test_pins.py
+    checks on GitHub that the pin is not older than CISCO_MCP_SCANNER_FLOOR_SHA."""
+    import tomllib
+    if scanner is None or root is None:
+        return "the installed Cisco mcp-scanner cannot be located"
+    try:
+        receipt = tomllib.loads((Path(root) / "uv-receipt.toml").read_text(encoding="utf-8"))
+        entries = [e.get("install-path", "") for e in receipt["tool"]["entrypoints"]
+                   if isinstance(e, dict) and e.get("name") == "mcp-scanner"]
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, KeyError, TypeError) as exc:
+        return f"the uv receipt of the Cisco mcp-scanner is unreadable ({exc})"
+    if not any(entry and _same_file(entry, scanner) for entry in entries):
+        return (f"mcp-scanner on PATH ({scanner}) is not the one of the uv tool "
+                f"environment {root}")
+    records = [p for pattern in ("Lib/site-packages/cisco_ai_mcp_scanner-*.dist-info",
+                                 "lib/python*/site-packages/cisco_ai_mcp_scanner-*.dist-info")
+               for p in Path(root).glob(pattern)]
+    if len(records) != 1:
+        return f"expected one installed cisco-ai-mcp-scanner, found {len(records)}"
+    try:
+        data = json.loads((records[0] / "direct_url.json").read_text(encoding="utf-8"))
+        commit = data["vcs_info"]["commit_id"]
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
+        return f"the installed Cisco mcp-scanner commit is unreadable ({exc!r})"
+    pinned = _pins.CISCO_MCP_SCANNER_SHA
+    if commit != pinned:
+        return (f"the installed Cisco mcp-scanner is commit {commit}, not the pinned "
+                f"{pinned} (floor {_pins.CISCO_MCP_SCANNER_FLOOR_SHA})")
+    return None
 
 
 def mcpscanner_python() -> str:

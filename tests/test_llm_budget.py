@@ -13,6 +13,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 os.environ.setdefault("AGENT_GUARD_NO_USER_CONFIG", "1")  # never read this machine's personal config
 from _llm_budget import Budget, Paused, atomic_json, exclusive_lock, policy_from_profile
+from _pins import SKILLSPECTOR_VERSION
 from _llm_profile import ProfileError
 
 CAMPAIGN = {"kind": "api", "protocol": "openai", "base_url": "https://api.cerebras.ai/v1",
@@ -328,7 +329,9 @@ def clean_report(**metadata):
                                 "max_issue_severity": "NONE"},
             "issues": [],
             "metadata": {"llm_requested": True, "llm_available": True,
-                         "llm_calls_attempted": 4, "llm_calls_succeeded": 4, **metadata},
+                         "llm_calls_attempted": 4, "llm_calls_succeeded": 4,
+                         # Real reports carry it; the verdict enforces its floor.
+                         "skillspector_version": SKILLSPECTOR_VERSION, **metadata},
             "execution_successful": True,
             "analysis_completeness": {"is_complete": True, "execution_successful": True,
                                       "coverage_percent": 100.0,
