@@ -434,6 +434,13 @@ def cisco_install_problem(scanner, root) -> str | None:
     if not any(entry and _same_file(entry, scanner) for entry in entries):
         return (f"mcp-scanner on PATH ({scanner}) is not the one of the uv tool "
                 f"environment {root}")
+    return cisco_commit_problem(root)
+
+
+def cisco_commit_problem(root) -> str | None:
+    """None when the uv tool environment `root` holds the pinned Cisco commit."""
+    if root is None:
+        return "the installed Cisco mcp-scanner cannot be located"
     records = [p for pattern in ("Lib/site-packages/cisco_ai_mcp_scanner-*.dist-info",
                                  "lib/python*/site-packages/cisco_ai_mcp_scanner-*.dist-info")
                for p in Path(root).glob(pattern)]
@@ -452,29 +459,24 @@ def cisco_install_problem(scanner, root) -> str | None:
 
 
 def mcpscanner_python() -> str:
-    """Return a Python executable that can import Cisco's mcpscanner package.
+    """Return the Python of the setup's uv tool environment for Cisco's scanner.
 
-    The setup's `uv tool install` (tool name cisco-ai-mcp-scanner, pinned in
-    scripts/_pins.py) exposes `mcp-scanner` on PATH, but
-    not necessarily the package in the Python running this wrapper. Prefer the
-    current interpreter when it works, otherwise ask uv for the tool venv.
+    Only that environment (tool name cisco-ai-mcp-scanner, pinned in
+    scripts/_pins.py) is used, and only when it holds the pinned commit: another
+    mcpscanner importable by the Python running this wrapper would be an
+    unchecked build (reasoning profiles and the VirusTotal helper run here).
     """
-    # Isolated (-I): a mcpscanner.py in the working directory is not imported.
-    probe = subprocess.run(
-        [sys.executable, "-I", "-c", "import mcpscanner"],
-        capture_output=True,
-        text=True,
-    )
-    if probe.returncode == 0:
-        return sys.executable
-
-    uv = _exe.which("uv")
-    if uv is None:
-        die("uv not found on PATH and current Python cannot import mcpscanner.")
-    tool_dir = subprocess.run([uv, "tool", "dir"], capture_output=True, text=True)
-    if tool_dir.returncode != 0:
+    if _exe.which("uv") is None:
+        die("uv not found on PATH -- needed to locate the cisco-ai-mcp-scanner environment.")
+    root = cisco_tool_root()
+    if root is None:
         die("Could not locate uv tool directory for cisco-ai-mcp-scanner.")
-    root = Path(tool_dir.stdout.strip()) / "cisco-ai-mcp-scanner"
+    problem = cisco_commit_problem(root)
+    if problem:
+        print("\n" + "=" * 60)
+        print(f"[BLOCK] NO VERDICT -- {problem}. Re-run the setup to install the "
+              "pinned Cisco mcp-scanner.")
+        sys.exit(2)
     candidates = [
         root / "Scripts" / "python.exe",
         root / "bin" / "python",

@@ -91,6 +91,16 @@ class InstalledCommitTests(unittest.TestCase):
         self.assertIsNotNone(scan_mcp.cisco_install_problem(str(self.entry), None))
         self.assertIsNotNone(scan_mcp.cisco_install_problem(None, tool_env(self.root / "x")))
 
+    def test_scanner_python_of_an_unpinned_environment_gives_no_verdict(self):
+        # Reasoning profiles and the VirusTotal helper start Cisco through this Python.
+        tool = tool_env(self.root, "0" * 40)
+        out = io.StringIO()
+        with patch.object(scan_mcp, "cisco_tool_root", return_value=tool), \
+                contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as stop:
+            scan_mcp.mcpscanner_python()
+        self.assertEqual(stop.exception.code, 2)
+        self.assertIn("NO VERDICT", out.getvalue())
+
     def test_remote_scan_gives_no_verdict_before_cisco_runs(self):
         tool = tool_env(self.root, "0" * 40)
 
@@ -114,6 +124,30 @@ class RealInstallationTests(unittest.TestCase):
         self.assertIsNotNone(scan_mcp.MCP_SCANNER, "mcp-scanner not on PATH")
         self.assertIsNone(scan_mcp.cisco_install_problem(scan_mcp.MCP_SCANNER,
                                                          scan_mcp.cisco_tool_root()))
+
+    def test_a_second_mcpscanner_in_the_running_python_is_not_used(self):
+        # Reasoning profiles and the VirusTotal helper run Cisco through
+        # mcpscanner_python(); it must be the checked uv tool environment even
+        # when the Python running agent-guard can import another mcpscanner.
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            venv = Path(d) / "venv"
+            subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True, timeout=300)
+            python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            site = subprocess.run([str(python), "-I", "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+                                  capture_output=True, text=True, check=True).stdout.strip()
+            (Path(site) / "mcpscanner").mkdir()
+            (Path(site) / "mcpscanner" / "__init__.py").write_text("", encoding="utf-8")
+            done = subprocess.run(
+                [str(python), "-I", "-c",
+                 "import sys; sys.path.insert(0, sys.argv[1]); import scan_mcp; "
+                 "print(scan_mcp.mcpscanner_python())", str(ROOT / "scripts")],
+                capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        chosen = Path(done.stdout.strip().splitlines()[-1])
+        root = scan_mcp.cisco_tool_root()
+        self.assertTrue(os.path.normcase(str(chosen)).startswith(os.path.normcase(str(root))),
+                        f"{chosen} is not in {root}")
 
     def test_real_installation_with_another_pin_is_refused(self):
         with patch.object(_pins, "CISCO_MCP_SCANNER_SHA", "0" * 40):

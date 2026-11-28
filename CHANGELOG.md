@@ -16,7 +16,9 @@
   mcp-scanner keeps package version 4.8.7 across commits, so its floor is a
   commit: remote and sandbox scans read the installed commit from the uv tool
   environment (`direct_url.json`) and give NO VERDICT unless the `mcp-scanner`
-  on PATH belongs to that environment and is the pinned commit; the
+  on PATH belongs to that environment and is the pinned commit; reasoning
+  profiles and the VirusTotal helper run only the Python of that checked
+  environment, never another `mcpscanner` the wrapper's Python can import; the
   integration tests check on GitHub that the pin is not older than the floor.
   Tests now fail when a pin drops below its floor.
 - A skills lock entry that names the extracted archive path but not
