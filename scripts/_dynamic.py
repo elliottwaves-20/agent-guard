@@ -310,12 +310,20 @@ def build_analysis_image() -> str:
     return tag
 
 
-def sandbox_prep_script(images=None, tag: str = SANDBOX_TAG) -> str:
-    """Shell script run before `analyze -nopull`: pull each inner sandbox image by
+def sandbox_prep_script(images=None, tag: str = SANDBOX_TAG, runsc_floor: str | None = None) -> str:
+    """Shell script run before `analyze -nopull`: stop unless the image's runsc
+    meets its floor (_pins.VERSION_FLOORS), then pull each inner sandbox image by
     its pinned digest, tag it as `tag` and check the tag. Without the tag, podman
     would pull `tag` from the registry on its own (`--pull=missing`)."""
     images = _pins.DYNAMIC_SANDBOX_IMAGES if images is None else images
-    lines = ["set -eu"]
+    floor = _pins.VERSION_FLOORS["gvisor-runsc"][0] if runsc_floor is None else runsc_floor
+    _pins.version_tuple(floor)  # only a numeric floor reaches the shell
+    lines = ["set -eu",
+             "v=$(runsc --version | sed -n 's/^runsc version release-//p')",
+             # sort -V -C succeeds only when floor <= v (already in version order).
+             f'if [ -z "$v" ] || ! {{ echo {floor}; echo "$v"; }} | sort -V -C; then',
+             f'  echo "agent-guard: runsc ${{v:-unknown}} is below the required {floor}" >&2; exit 3',
+             "fi"]
     for image, digest in images.items():
         ref = f"{SANDBOX_REGISTRY}/{image}"
         lines += [f"podman pull -q {ref}@{digest} >/dev/null",
@@ -361,6 +369,9 @@ def _no_verdict(reason: str) -> int:
 
 
 def run(ecosystem: str, spec: str, allow_hosts=()) -> int:
+    refused = _pins.below_floor("gvisor-runsc", GVISOR_VERSION)
+    if refused:
+        return _no_verdict(refused)
     if _exe.which("docker") is None:
         return _no_verdict("Docker was not found on PATH. Install/start Docker, or re-run "
                            "with --no-dynamic to skip this stage knowingly")

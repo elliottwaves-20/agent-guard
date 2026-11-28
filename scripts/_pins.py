@@ -66,6 +66,9 @@ SKILLSPECTOR_SHA = "c323ad4c43e3c8f2de051572cc25b2711d11e648"
 CISCO_MCP_SCANNER_VERSION = "4.8.7"
 CISCO_MCP_SCANNER_REPO = "https://github.com/cisco-ai-defense/mcp-scanner"
 CISCO_MCP_SCANNER_SHA = "8c3cae130a12afb7b3abfe9c8a4e2a5e2b103735"
+# Oldest commit the pin may move back to (the package version stays 4.8.7,
+# so the floor is a commit; tests/test_pins.py checks it on GitHub).
+CISCO_MCP_SCANNER_FLOOR_SHA = "8c3cae130a12afb7b3abfe9c8a4e2a5e2b103735"
 CISCO_LITELLM_REQUIREMENT = "litellm>=1.106.5,!=1.107.0"
 
 # Dependency window for every `uv tool install` in the setup scripts. A pinned
@@ -135,3 +138,40 @@ DYNAMIC_SANDBOX_IMAGES = {
     "static-analysis": "sha256:4090d93047421928630df0bd9a54ad38bdff681ff2cfb0dfd112f1d9ed1efdec",
 }
 DYNAMIC_GVISOR_VERSION = "20261116.0"  # release-20261116.0, published 2026-11-17
+
+# Lowest version each pinned tool may run with, and why. A version below its
+# floor ends the scan with NO VERDICT at run time (_dynamic, _skillspector,
+# _skills_cli), and tests/test_pins.py fails when a pin drops below it. Raise a
+# floor with its reason; never lower one to make a pin fit.
+VERSION_FLOORS = {
+    "gvisor-runsc": ("20261116.0", "CVE-2026-95702 affects runsc before 20260831.0"),
+    "skillspector": ("2.13.7", "first release tag on NVIDIA main; carries #1148 "
+                               "(locked pyasn1, cryptography and pyjwt past advisories)"),
+    "skills-cli": ("1.9.0", "VULN-16995 (symlinks dereferenced outside the skill, "
+                            "fixed in 1.7.5) and deletions of agent directories before 1.8.0"),
+}
+
+
+def version_tuple(version) -> tuple:
+    """'2.13.7', 'v2.13.7' or 'release-20261116.0' as a tuple of ints, compared
+    numerically (so 2.9.0 < 2.13.7). Anything else raises ValueError."""
+    text = str(version or "").strip()
+    for prefix in ("release-", "v"):
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+    parts = text.split(".")
+    if not text or not all(p.isdigit() for p in parts):
+        raise ValueError(f"not a numeric version: {version!r}")
+    return tuple(int(p) for p in parts)
+
+
+def below_floor(tool: str, version) -> str | None:
+    """None when `version` meets the floor of `tool`, else the reason to refuse.
+    An unreadable version is refused too (fail closed)."""
+    floor, reason = VERSION_FLOORS[tool]
+    try:
+        if version_tuple(version) >= version_tuple(floor):
+            return None
+    except ValueError:
+        return f"{tool} version {version!r} is unreadable; at least {floor} is required ({reason})"
+    return f"{tool} {version} is below the required {floor} ({reason})"

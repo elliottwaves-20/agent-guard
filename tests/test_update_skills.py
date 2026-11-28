@@ -612,6 +612,19 @@ class StagingBoundaryTests(unittest.TestCase):
                     self._stage_with_lock(work, {"version": 2, "skills": {"alpha": bad_entry}},
                                           repo_root=repo_root)
 
+    def test_stage_rejects_a_non_local_source_type_even_with_the_archive_path(self):
+        for source_type in ("github", "git", None):
+            with self.subTest(source_type=source_type), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                repo_root = work / "_archive" / "r-aaaa"
+                write_skill(work / ".agents" / "skills" / "alpha", "v1")
+                entry = {"source": str(repo_root)}
+                if source_type is not None:
+                    entry["sourceType"] = source_type
+                with self.assertRaises(staging.StageError):
+                    self._stage_with_lock(work, {"version": 2, "skills": {"alpha": entry}},
+                                          repo_root=repo_root)
+
     def test_stage_rejects_lock_entry_with_missing_skill_md(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)

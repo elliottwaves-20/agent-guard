@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.2 - unreleased
+
+### Security
+
+- Version floors (`scripts/_pins.py`, `VERSION_FLOORS`): gVisor `runsc`
+  20261116.0 (CVE-2026-95702), SkillSpector 2.13.7 and the `skills` CLI 1.9.0
+  (VULN-16995). A version below its floor, or one that cannot be read, ends the
+  scan with NO VERDICT instead of running an older tool. This is checked at run
+  time: the dynamic analysis reads `runsc --version` inside the analysis image
+  before `analyze` starts, SkillSpector scans read the version from the report,
+  and the `skills` CLI pin is checked before verification, even when a cached
+  verification exists. The Cisco mcp-scanner keeps package version 4.8.7 across
+  commits, so its floor is a commit, checked against GitHub by the integration
+  tests. Tests now fail when a pin drops below its floor.
+- A skills lock entry that names the extracted archive path but not
+  `sourceType: "local"` is now covered by its own test.
+
 ## 0.6.1 - 2026-11-28
 
 ### Security

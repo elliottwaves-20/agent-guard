@@ -142,6 +142,36 @@ class PinTests(unittest.TestCase):
         for digest in _pins.DYNAMIC_SANDBOX_IMAGES.values():
             self.assertRegex(digest, r"^sha256:[0-9a-f]{64}$")
 
+    def test_version_order_is_numeric_not_lexical(self):
+        self.assertLess(_pins.version_tuple("2.9.0"), _pins.version_tuple("2.13.7"))
+        self.assertLess(_pins.version_tuple("20260216.0"), _pins.version_tuple("20261116.0"))
+        self.assertEqual(_pins.version_tuple("v2.13.7"), _pins.version_tuple("2.13.7"))
+        self.assertEqual(_pins.version_tuple("release-20261116.0"), (20261116, 0))
+        for bad in ("", "latest", "2.x", None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                _pins.version_tuple(bad)
+
+    def test_every_pin_meets_its_floor(self):
+        import _skills_cli
+        pinned = {"gvisor-runsc": _pins.DYNAMIC_GVISOR_VERSION,
+                  "skillspector": _pins.SKILLSPECTOR_VERSION,
+                  "skills-cli": _skills_cli.SKILLS_VERSION}
+        self.assertEqual(set(pinned), set(_pins.VERSION_FLOORS))
+        for tool, version in pinned.items():
+            with self.subTest(tool=tool):
+                self.assertIsNone(_pins.below_floor(tool, version))
+
+    def test_versions_below_the_floor_are_refused(self):
+        # The versions 0.6.0 shipped, one of them affected by CVE-2026-95702.
+        for tool, old in (("gvisor-runsc", "20260216.0"), ("skillspector", "2.12.0"),
+                          ("skills-cli", "1.7.0")):
+            with self.subTest(tool=tool):
+                message = _pins.below_floor(tool, old)
+                self.assertIsNotNone(message)
+                self.assertIn(old, message)
+        self.assertIsNotNone(_pins.below_floor("skillspector", None))
+        self.assertIsNotNone(_pins.below_floor("skillspector", "unknown"))
+
     def test_upstream_pin_api_uses_unredirected_github_auth_header(self):
         import urllib.request
         from unittest.mock import patch
@@ -208,6 +238,12 @@ class UpstreamPinTests(unittest.TestCase):
                          "https://github.com/cisco-ai-defense/mcp-scanner")
         diff = self.api("repos/cisco-ai-defense/mcp-scanner/compare/"
                         f"{_pins.CISCO_MCP_SCANNER_SHA}...main")
+        self.assertIn(diff["status"], ("ahead", "identical"))
+
+    def test_cisco_pin_is_not_older_than_its_floor(self):
+        # The package version stays 4.8.7 across commits, so the floor is a commit.
+        diff = self.api("repos/cisco-ai-defense/mcp-scanner/compare/"
+                        f"{_pins.CISCO_MCP_SCANNER_FLOOR_SHA}...{_pins.CISCO_MCP_SCANNER_SHA}")
         self.assertIn(diff["status"], ("ahead", "identical"))
 
 

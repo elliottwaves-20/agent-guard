@@ -138,6 +138,14 @@ class VerificationGateTests(unittest.TestCase):
         with patch.multiple(cli, **self._patches(registry_metadata=boom, guarddog_report=boom)):
             self.assertTrue(cli.verify_pinned_package())
 
+    def test_pin_below_the_floor_is_refused_even_when_cached(self):
+        # A pin lowered back to 1.7.0 (VULN-16995) must not pass on an old cache entry.
+        self.marker.write_text(json.dumps({
+            "version": "1.7.0", "shasum": cli.SKILLS_SHASUM, "integrity": cli.SKILLS_INTEGRITY,
+            "review_digest": cli.review_digest(self.review), "accepted": True}), encoding="utf-8")
+        with patch.object(cli, "SKILLS_VERSION", "1.7.0"):
+            self.assertFalse(self._run())
+
     def test_unreviewed_finding_blocks_delegation(self):
         report = guarddog_report(rule="threat-runtime-keylogging",
                                  location="package/dist/cli.mjs:10", match="keylog")

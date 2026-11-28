@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import _exe  # noqa: E402
+import _pins  # noqa: E402
 os.environ.setdefault("AGENT_GUARD_NO_USER_CONFIG", "1")  # never read this machine's personal config
 
 # The wrapper resolves its provider at import time. Hide the caller's provider
@@ -215,7 +216,8 @@ class SkillSpectorWrapperTests(unittest.TestCase):
                                 "max_issue_severity": "NONE"},
             "issues": [],
             "metadata": {"llm_requested": True, "llm_available": True,
-                         "llm_calls_attempted": 4, "llm_calls_succeeded": 4},
+                         "llm_calls_attempted": 4, "llm_calls_succeeded": 4,
+                         "skillspector_version": _pins.SKILLSPECTOR_VERSION},
             "execution_successful": True,
             "analysis_completeness": {"is_complete": True,
                                       "execution_successful": True,

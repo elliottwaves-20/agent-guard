@@ -41,6 +41,7 @@ import urllib.request
 from pathlib import Path
 
 import _exe
+import _pins
 from _skillspector import run_bounded
 
 # -- pinned release -----------------------------------------------------------
@@ -260,6 +261,10 @@ def verify_pinned_package(force: bool = False) -> bool:
     """Pin check plus GuardDog scan against the reviewed findings, cached."""
     import scan_cli
 
+    refused = _pins.below_floor("skills-cli", SKILLS_VERSION)
+    if refused:
+        print(f"  skills CLI: {refused} -- not running it.")
+        return False
     review_file = review_path()
     try:
         review = load_review(review_file)

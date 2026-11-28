@@ -416,6 +416,21 @@ class RunTests(unittest.TestCase):
             self.assertIn(f"podman image inspect --format '{{{{.Digest}}}}' {ref}:{dyn.SANDBOX_TAG})\" = {digest}", script)
         self.assertTrue(script.rstrip().endswith('exec "$@"'), script)
 
+    def test_prep_script_refuses_runsc_below_the_floor_before_analyze(self):
+        script = dyn.sandbox_prep_script({})
+        floor = _pins.VERSION_FLOORS["gvisor-runsc"][0]
+        self.assertIn("runsc --version", script)
+        self.assertIn(floor, script)
+        self.assertLess(script.index("runsc --version"), script.index('exec "$@"'))
+
+    def test_run_refuses_a_gvisor_pin_below_the_floor(self):
+        buf = io.StringIO()
+        with patch.object(dyn, "GVISOR_VERSION", "20260216.0"),                 patch.object(dyn, "build_analysis_image",
+                             side_effect=AssertionError("must not build")),                 redirect_stdout(buf):
+            self.assertEqual(dyn.run("npm", "is-number@7.0.0"), 2)
+        self.assertIn("NO VERDICT", buf.getvalue())
+        self.assertIn("20260216.0", buf.getvalue())
+
     def test_without_version_no_version_flag(self):
         argv = dyn.docker_argv("pypi", "six", None, Path("/tmp/out"))
         self.assertNotIn("-version", argv)

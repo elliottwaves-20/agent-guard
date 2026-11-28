@@ -89,6 +89,7 @@ load_agent_guard_env()
 # the scan with settings the user did not choose.
 import _exe
 import _llm_profile
+import _pins
 import _providers
 from _parse_spans import PARSE_SPAN_ANALYZERS
 import _user_config
@@ -671,6 +672,14 @@ def run_skillspector(src: Path, runtime_hint: bool = False, *,
                 print(f"[BLOCK] NO VERDICT -- could not save report: {_console_text(exc)}")
                 return 2
             print(f"  Report saved: {_console_text(report_output)}")
+        if data is not None:
+            metadata = data.get("metadata")
+            running = metadata.get("skillspector_version") if isinstance(metadata, dict) else None
+            refused = _pins.below_floor("skillspector", running)
+            if refused:
+                print(f"[BLOCK] NO VERDICT -- {_console_text(refused)}. Re-run the setup "
+                      "to install the pinned SkillSpector.")
+                return 2
         if reviewed is not None and data is not None:
             metadata = data.get("metadata")
             actual = metadata.get("skillspector_version") if isinstance(metadata, dict) else None

@@ -15,10 +15,11 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 os.environ.setdefault("AGENT_GUARD_NO_USER_CONFIG", "1")  # never read this machine's personal config
 ss = importlib.import_module("_skillspector")
+_pins = importlib.import_module("_pins")
 
 
 def baseline_data():
-    return {"version": 2, "scanner_version": "2.12.0", "rules": [],
+    return {"version": 2, "scanner_version": _pins.SKILLSPECTOR_VERSION, "rules": [],
             "fingerprints": [{"hash": "sha256:" + "a" * 64, "rule_id": "PE3",
                               "file": "SKILL.md", "reason": "Reviewed configuration reference"}]}
 
@@ -28,7 +29,7 @@ def clean_report():
             "execution_successful": True,
             "analysis_completeness": {"is_complete": True, "execution_successful": True,
                                       "entirely_uninspected_files": 0, "partially_inspected_files": 0},
-            "metadata": {"skillspector_version": "2.12.0", "llm_available": True}}
+            "metadata": {"skillspector_version": _pins.SKILLSPECTOR_VERSION, "llm_available": True}}
 
 
 class ReviewedBaselineTests(unittest.TestCase):
@@ -83,9 +84,13 @@ class ReviewedBaselineTests(unittest.TestCase):
             policy = Path(tmp) / "review.json"
             policy.write_text(json.dumps(baseline_data()))
             data = clean_report()
-            data["metadata"]["skillspector_version"] = "2.11.2"
-            code, calls = self._scan(tmp, data, baseline=policy)
+            # Above the floor, so only the baseline mismatch can refuse it.
+            data["metadata"]["skillspector_version"] = "99.0.0"
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code, calls = self._scan(tmp, data, baseline=policy)
             self.assertEqual(code, 2)
+            self.assertIn("baseline scanner version does not match", out.getvalue())
             self.assertIn("--show-suppressed", calls[0])
 
     def test_explicit_review_preserves_report_and_partial_llm_blocks(self):

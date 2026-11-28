@@ -106,6 +106,21 @@ class DynamicImageTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             self.assertEqual(dyn.verdict(report), 0)
 
+    def test_prep_script_stops_when_runsc_is_below_the_floor(self):
+        def prep(floor):
+            return subprocess.run(
+                ["docker", "run", "--rm", self.tag, "sh", "-c",
+                 dyn.sandbox_prep_script({}, runsc_floor=floor), "sh", "echo", "reached"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+        ok = prep(_pins.VERSION_FLOORS["gvisor-runsc"][0])
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(ok.stdout.strip(), "reached")
+        low = prep("20991231.0")
+        self.assertNotEqual(low.returncode, 0)
+        self.assertNotIn("reached", low.stdout)
+        self.assertIn("runsc", low.stderr)
+        self.assertIn("20261116.0", low.stderr)
+
     def _prep(self, images):
         script = dyn.sandbox_prep_script(images)
         return subprocess.run(
