@@ -168,6 +168,70 @@ class VerificationGateTests(unittest.TestCase):
             guarddog_report=lambda version=cli.SKILLS_VERSION, timeout=900.0: {"results": {}, "issues": 0}))
 
 
+@unittest.skipUnless(os.environ.get("AGENT_GUARD_INTEGRATION") == "1",
+                     "set AGENT_GUARD_INTEGRATION=1 to run the gate against the npm "
+                     "registry and GuardDog")
+class RealVerificationGateTests(unittest.TestCase):
+    """The gate with its real counterparts: npm registry and GuardDog (Docker).
+
+    Only the cache marker (and, for the old version, the reviewed-findings file)
+    lives in a temporary directory, so these runs never touch this machine's
+    verification state."""
+
+    OLD = "1.7.0"  # below the skills-cli floor (VULN-16995)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.marker = self.root / "marker.json"
+
+    def _verify(self, **patches):
+        out = io.StringIO()
+        with patch.multiple(cli, verification_marker=lambda version=None: self.marker,
+                            **patches), contextlib.redirect_stdout(out):
+            accepted = cli.verify_pinned_package(force=True)
+        return accepted, out.getvalue()
+
+    def test_current_pin_passes_the_real_gate(self):
+        accepted, out = self._verify()
+        self.assertTrue(accepted, out)
+        self.assertEqual(json.loads(self.marker.read_text(encoding="utf-8"))["version"],
+                         cli.SKILLS_VERSION)
+
+    def test_pin_below_the_floor_is_refused_although_everything_else_matches(self):
+        # Registry digests and GuardDog findings of the old version are real and
+        # are written into a matching reviewed-findings file, so the floor is
+        # the only reason left to refuse it.
+        old = self.OLD
+        registry, guarddog, matches = cli.registry_metadata, cli.guarddog_report, cli.integrity_matches
+        dist = registry(old)["dist"]
+        report = guarddog(old)
+        self.assertIsNotNone(report, "GuardDog gave no report for the old version")
+        findings = [{"rule": r, "file": f, "match": m, "reason": "test"}
+                    for r, f, m in sorted(cli.blocking_findings(report))]
+        self.assertTrue(all(e["match"].strip() for e in findings), findings)
+        review = self.root / f"skills-cli-{old}.json"
+        review.write_text(json.dumps({
+            "version": 1, "package": cli.SKILLS_PACKAGE, "package_version": old,
+            "shasum": dist["shasum"], "integrity": dist["integrity"],
+            "reviewed_on": "2026-11-28",
+            "findings": findings or [{"rule": "none", "file": "-", "match": "-",
+                                      "reason": "test"}],
+        }), encoding="utf-8")
+        accepted, out = self._verify(
+            SKILLS_VERSION=old, SKILLS_SHASUM=dist["shasum"],
+            SKILLS_INTEGRITY=dist["integrity"],
+            review_path=lambda version=None: review,
+            registry_metadata=lambda version=None: registry(old),
+            integrity_matches=lambda meta, shasum=None, integrity=None: matches(
+                meta, dist["shasum"], dist["integrity"]),
+            guarddog_report=lambda version=None, timeout=900.0: report)
+        self.assertFalse(accepted, out)
+        self.assertIn(f"skills-cli {old} is below the required", out)
+        self.assertFalse(self.marker.exists())
+
+
 class InvocationTests(unittest.TestCase):
     def test_default_targets_every_agent_the_cli_detects(self):
         self.assertEqual(cli.agent_names(None), ["*"])
