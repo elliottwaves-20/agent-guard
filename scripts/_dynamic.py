@@ -33,12 +33,15 @@ import re
 import subprocess
 import tempfile
 import uuid
+import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import _egress
 import _exe
 import _pins
+import _url_resolver
 from _skillspector import run_bounded
 
 # OpenSSF package-analysis base image (rel-38, 2026-05-20), pinned by digest,
@@ -49,6 +52,9 @@ SANDBOX_REGISTRY = "gcr.io/ossf-malware-analysis"
 GVISOR_VERSION = _pins.DYNAMIC_GVISOR_VERSION
 GVISOR_SUITE = GVISOR_VERSION.split(".", 1)[0]
 DOCKER_IMAGE = "agent-guard-dynamic-analysis"
+# Build files of the locally built analysis image (agent-guard#30); their ARGs
+# come from build_args(), and analysis_image() hashes them into the tag.
+IMAGE_DIR = Path(__file__).resolve().parent / "dynamic_image"
 DYNAMIC_DOCKERFILE = (
     f"FROM {BASE_IMAGE}\n"
     f'RUN echo "deb [signed-by=/etc/apt/keyrings/gvisor.key] '
@@ -280,9 +286,55 @@ def verdict(report: Report) -> int:
 
 # -- running the analysis ---------------------------------------------------------
 
-def analysis_image() -> str:
-    digest = hashlib.sha256(DYNAMIC_DOCKERFILE.encode("utf-8")).hexdigest()[:12]
-    return f"{DOCKER_IMAGE}:{digest}"
+def build_args() -> dict:
+    """The ARG values of the build files in IMAGE_DIR, all from _pins."""
+    return {
+        "DEBIAN_IMAGE": _pins.ANALYSIS_DEBIAN_IMAGE,
+        "GOLANG_IMAGE": _pins.ANALYSIS_GOLANG_IMAGE,
+        "BUILDPACK_DEPS_IMAGE": _pins.ANALYSIS_BUILDPACK_DEPS_IMAGE,
+        "ALPINE_IMAGE": _pins.ANALYSIS_ALPINE_IMAGE,
+        "GVISOR_VERSION": _pins.DYNAMIC_GVISOR_VERSION,
+        "GVISOR_KEY_SHA256": _pins.ANALYSIS_GVISOR_KEY_SHA256,
+        "AWSCLI_VERSION": _pins.ANALYSIS_AWSCLI_VERSION,
+        "AWSCLI_SHA256": _pins.ANALYSIS_AWSCLI_SHA256,
+    }
+
+
+def fetch_rel38(dest: Path) -> Path:
+    """Download the pinned package-analysis commit ZIP, check its sha256 and
+    extract it under `dest`; returns the source root. Any failure raises
+    RuntimeError (no image, so no verdict). Nothing is extracted on a mismatch."""
+    url = (f"https://github.com/{_pins.ANALYSIS_SOURCE_REPO}/archive/"
+           f"{_pins.ANALYSIS_SOURCE_COMMIT}.zip")
+    try:
+        data = _url_resolver.http_bytes(url)
+    except (_url_resolver.FetchError, TimeoutError, OSError) as exc:
+        raise RuntimeError(f"package-analysis source download failed ({exc})") from exc
+    got = hashlib.sha256(data).hexdigest()
+    if got != _pins.ANALYSIS_SOURCE_ZIP_SHA256:
+        raise RuntimeError(f"package-analysis source {url} has sha256 {got}, "
+                           f"pinned {_pins.ANALYSIS_SOURCE_ZIP_SHA256}")
+    try:
+        _url_resolver.safe_extract_zip(data, Path(dest))
+        return _url_resolver.first_child_dir(Path(dest)).resolve()
+    except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError,
+            NotImplementedError, ValueError, OSError) as exc:
+        raise RuntimeError(f"package-analysis source extraction failed ({exc})") from exc
+
+
+def analysis_image(image_dir: Path | None = None) -> str:
+    """Image tag = hash over every build file in `image_dir` (default IMAGE_DIR)
+    and the pins they are built with, so any change builds a new image."""
+    root = Path(IMAGE_DIR if image_dir is None else image_dir)
+    h = hashlib.sha256()
+    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+        h.update(path.relative_to(root).as_posix().encode("utf-8") + b"\0")
+        h.update(hashlib.sha256(path.read_bytes()).digest())
+    pins = dict(build_args(), SOURCE_REPO=_pins.ANALYSIS_SOURCE_REPO,
+                SOURCE_COMMIT=_pins.ANALYSIS_SOURCE_COMMIT,
+                SOURCE_ZIP_SHA256=_pins.ANALYSIS_SOURCE_ZIP_SHA256)
+    h.update(json.dumps(pins, sort_keys=True).encode("utf-8"))
+    return f"{DOCKER_IMAGE}:{h.hexdigest()[:12]}"
 
 
 def build_analysis_image() -> str:

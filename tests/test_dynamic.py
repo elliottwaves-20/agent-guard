@@ -6,13 +6,17 @@ machine (npm is-number / esbuild, PyPI six, and a harmless fixture that reads
 plants in its environment are replaced by an obvious placeholder so no
 key-shaped string lands in the repository. No test here touches Docker.
 """
+import hashlib
 import importlib
 import io
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -668,6 +672,96 @@ class UrlScanTests(unittest.TestCase):
         self.assertEqual(code, 0)
         run.assert_not_called()
         offer.assert_called_once()
+
+
+def _zip_bytes(files: dict) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for name, text in files.items():
+            zf.writestr(name, text)
+    return buf.getvalue()
+
+
+class SourceArchiveTests(unittest.TestCase):
+    """fetch_rel38: the network answer is faked (allowed for the network; the
+    real download is the contract test in tests/test_dynamic_image.py)."""
+
+    ARCHIVE = {"package-analysis-x/cmd/analyze/Dockerfile": "FROM x\n",
+               "package-analysis-x/go.mod": "module x\n"}
+
+    def test_wrong_checksum_stops_before_extracting(self):
+        data = _zip_bytes(self.ARCHIVE)
+        with tempfile.TemporaryDirectory() as d, \
+                patch.object(dyn._url_resolver, "http_bytes", return_value=data) as fetch:
+            with self.assertRaisesRegex(RuntimeError, "sha256"):
+                dyn.fetch_rel38(Path(d))
+            self.assertEqual(list(Path(d).iterdir()), [])
+        url = fetch.call_args.args[0]
+        self.assertEqual(url, f"https://github.com/{_pins.ANALYSIS_SOURCE_REPO}/archive/"
+                              f"{_pins.ANALYSIS_SOURCE_COMMIT}.zip")
+
+    def test_matching_checksum_extracts_the_tree(self):
+        data = _zip_bytes(self.ARCHIVE)
+        with tempfile.TemporaryDirectory() as d, \
+                patch.object(dyn._url_resolver, "http_bytes", return_value=data), \
+                patch.object(_pins, "ANALYSIS_SOURCE_ZIP_SHA256", hashlib.sha256(data).hexdigest()):
+            root = dyn.fetch_rel38(Path(d))
+            self.assertEqual(root.name, "package-analysis-x")
+            self.assertEqual((root / "cmd/analyze/Dockerfile").read_text(), "FROM x\n")
+
+    def test_download_error_is_a_runtime_error(self):
+        err = dyn._url_resolver.FetchError("could not fetch: boom")
+        with tempfile.TemporaryDirectory() as d, \
+                patch.object(dyn._url_resolver, "http_bytes", side_effect=err):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                dyn.fetch_rel38(Path(d))
+
+
+class AnalysisImageTagTests(unittest.TestCase):
+    """The build files in scripts/dynamic_image/ and their pins (real files)."""
+
+    FILES = ("Dockerfile", "sandbox-dynamic.Dockerfile", "sandbox-static.Dockerfile")
+
+    def test_every_build_arg_comes_from_the_pins_and_no_file_pins_itself(self):
+        declared = set()
+        for name in self.FILES:
+            text = (dyn.IMAGE_DIR / name).read_text(encoding="utf-8")
+            self.assertNotIn("@sha256:", text, name)
+            declared |= set(re.findall(r"^ARG ([A-Z0-9_]+)\s*$", text, re.M))
+            self.assertEqual(re.findall(r"^ARG [A-Z0-9_]+=", text, re.M), [], f"{name}: ARG default")
+        args = dyn.build_args()
+        self.assertEqual(declared, set(args))
+        for key, value in args.items():
+            self.assertTrue(value, f"pin for {key} is empty")
+        self.assertEqual(args["DEBIAN_IMAGE"], _pins.ANALYSIS_DEBIAN_IMAGE)
+        self.assertEqual(args["GVISOR_VERSION"], _pins.DYNAMIC_GVISOR_VERSION)
+        key = (dyn.IMAGE_DIR / "gvisor.key").read_bytes()
+        self.assertEqual(hashlib.sha256(key).hexdigest(), args["GVISOR_KEY_SHA256"])
+
+    def test_tag_changes_with_any_build_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            copy = Path(d) / "dynamic_image"
+            shutil.copytree(dyn.IMAGE_DIR, copy)
+            before = dyn.analysis_image(copy)
+            self.assertEqual(before, dyn.analysis_image(copy))
+            self.assertEqual(before, dyn.analysis_image())
+            self.assertTrue(before.startswith(f"{dyn.DOCKER_IMAGE}:"), before)
+            for name in (*self.FILES, "pypi-packages.txt", "gvisor.key"):
+                path = copy / name
+                original = path.read_bytes()
+                path.write_bytes(original + b"\n")
+                self.assertNotEqual(dyn.analysis_image(copy), before, name)
+                path.write_bytes(original)
+            (copy / "new-file").write_text("x")
+            self.assertNotEqual(dyn.analysis_image(copy), before, "new file")
+
+    def test_tag_changes_with_the_source_and_every_pin(self):
+        before = dyn.analysis_image()
+        for pin in ("ANALYSIS_SOURCE_COMMIT", "ANALYSIS_SOURCE_ZIP_SHA256",
+                    "ANALYSIS_GOLANG_IMAGE", "ANALYSIS_AWSCLI_SHA256", "DYNAMIC_GVISOR_VERSION"):
+            with patch.object(_pins, pin, "changed"):
+                self.assertNotEqual(dyn.analysis_image(), before, pin)
+        self.assertEqual(dyn.analysis_image(), before)
 
 
 if __name__ == "__main__":

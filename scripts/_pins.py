@@ -139,6 +139,41 @@ DYNAMIC_SANDBOX_IMAGES = {
 }
 DYNAMIC_GVISOR_VERSION = "20261116.0"  # release-20261116.0, published 2026-11-17
 
+# Locally built analysis image (agent-guard#30): the build files in
+# scripts/dynamic_image/ read these pins as build ARGs (_dynamic.build_args),
+# so this is the only place for them. The image tag is a hash over the build
+# files and these pins (_dynamic.analysis_image).
+#
+# Source: OpenSSF package-analysis rel-38 (tag rel-38, 2026-05-20, Apache-2.0)
+# as GitHub's commit ZIP; a different checksum means no image and no verdict.
+ANALYSIS_SOURCE_REPO = "ossf/package-analysis"
+ANALYSIS_SOURCE_COMMIT = "98cd1130815a3b5fb1cac44661ef93fa16da6962"
+ANALYSIS_SOURCE_ZIP_SHA256 = "de2090213b240268367f30372fc5fdf9e6c3089c3b5d4a970d4bc466d2aca3b5"
+# Base images by digest. Debian 13 carries podman 5.4.2, netavark 1.14.0 and
+# crun 1.21 from trixie/main. Go 1.27.4 (2026-11-10, security fixes) builds
+# analyze/worker and the static analysis and replaces Ubuntu's Go 1.22 inside
+# the dynamic sandbox. buildpack-deps 24.04 and Alpine 3.24 are the bases of the
+# two inner sandboxes (rel-38 uses the same lines).
+ANALYSIS_DEBIAN_IMAGE = ("debian:13@sha256:"
+                         "3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2")
+ANALYSIS_GOLANG_IMAGE = ("golang:1.27.4-trixie@sha256:"
+                         "430985542100b871e108ccc00e8dcc5eef08ca14ee5825e98ebf563d8ffec4ee")
+ANALYSIS_BUILDPACK_DEPS_IMAGE = ("buildpack-deps:24.04@sha256:"
+                                 "924bf5a2e44d8ad64669df739cc3a7d331dfb0a5b41815f0ca71a4819a503e8a")
+ANALYSIS_ALPINE_IMAGE = ("alpine:3.24@sha256:"
+                         "f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf")
+# gVisor's APT signing key, byte-identical with https://gvisor.dev/archive.key
+# (scripts/dynamic_image/gvisor.key; checked 2026-11-28).
+ANALYSIS_GVISOR_KEY_SHA256 = "757d2ebdf00cdc5661f88443e2bea848d3e2ded0780cbcd2d811be05e0c1d5dd"
+# AWS CLI v2 inside the dynamic sandbox, as bait for credential stealers. A
+# fixed release instead of the moving latest archive; the build stops before
+# aws/install unless the archive matches. Raised when Grype reports a fix.
+# 2.42.1 (tag 2026-11-21): PGP signature of the AWS CLI Team key
+# FB5DB77FD5C118B80511ADA8A6310ACC4672475C valid, AMSI and VirusTotal clean,
+# no OSV entry (checked 2026-11-29).
+ANALYSIS_AWSCLI_VERSION = "2.42.1"
+ANALYSIS_AWSCLI_SHA256 = "ff2631c32c5db291b099600f404bc493454ec66c125ff4604625da90480c1f47"
+
 # Lowest version each pinned tool may run with, and why. A version below its
 # floor ends the scan with NO VERDICT at run time (_dynamic, _skillspector,
 # _skills_cli), and tests/test_pins.py fails when a pin drops below it. Raise a

@@ -159,5 +159,21 @@ class DynamicImageTests(unittest.TestCase):
         self.assertLessEqual(published, datetime.now(timezone.utc) - timedelta(days=7))
 
 
+@unittest.skipUnless(os.environ.get("AGENT_GUARD_INTEGRATION") == "1",
+                     "set AGENT_GUARD_INTEGRATION=1 to download the package-analysis source")
+class SourceArchiveContractTests(unittest.TestCase):
+    """Contract test for the faked download in tests/test_dynamic.py
+    (SourceArchiveTests): GitHub's real commit ZIP matches the pinned sha256."""
+
+    def test_real_archive_matches_the_pin_and_holds_the_build_sources(self):
+        with tempfile.TemporaryDirectory(prefix="agent-guard-rel38-") as d:
+            root = dyn.fetch_rel38(Path(d))
+            self.assertEqual(root.name, f"package-analysis-{_pins.ANALYSIS_SOURCE_COMMIT}")
+            for rel in ("cmd/analyze/Dockerfile", "tools/gvisor/runsc_compat.sh",
+                        "tools/network/iptables.rules", "sandboxes/dynamicanalysis/bowerrc",
+                        "sandboxes/staticanalysis/staticanalyze.go"):
+                self.assertTrue((root / rel).is_file(), rel)
+
+
 if __name__ == "__main__":
     unittest.main()
