@@ -9,6 +9,7 @@ key-shaped string lands in the repository. No test here touches Docker.
 import hashlib
 import importlib
 import io
+import json
 import os
 import re
 import shutil
@@ -53,6 +54,20 @@ def phase(files=(), names=(), sockets=(), commands=(), status="completed"):
                                                 for n in names]}] if names else None,
             "Sockets": [{"Address": a, "Port": p, "Hostnames": list(h)} for a, p, h in sockets],
             "Commands": list(commands)}
+
+
+_MODULE_STATE = None
+
+
+def setUpModule():
+    """Every lock and state file of this module goes to a temporary directory."""
+    global _MODULE_STATE
+    _MODULE_STATE = tempfile.TemporaryDirectory()
+    env = patch.dict(os.environ, {"LOCALAPPDATA": _MODULE_STATE.name,
+                                  "XDG_STATE_HOME": _MODULE_STATE.name})
+    env.start()
+    unittest.addModuleCleanup(env.stop)
+    unittest.addModuleCleanup(_MODULE_STATE.cleanup)
 
 
 def npm_clean():
@@ -729,6 +744,258 @@ class SourceArchiveTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "download failed.*boom") as cm:
                     dyn.fetch_rel38(Path(d))
                 self.assertIs(type(cm.exception), RuntimeError, type(err).__name__)
+
+
+class _StateDir:
+    """A fresh state directory for one test (LOCALAPPDATA and XDG_STATE_HOME)."""
+
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._dir.cleanup)
+        env = patch.dict(os.environ, {"LOCALAPPDATA": self._dir.name,
+                                      "XDG_STATE_HOME": self._dir.name})
+        env.start()
+        self.addCleanup(env.stop)
+        self.state = Path(self._dir.name) / "agent-guard" / "dynamic"
+
+
+class StateDirTests(unittest.TestCase):
+    def test_an_empty_or_relative_base_never_gives_a_relative_path(self):
+        for env in ({"LOCALAPPDATA": "", "XDG_STATE_HOME": ""},
+                    {"LOCALAPPDATA": "rel", "XDG_STATE_HOME": "rel"}):
+            with patch.dict(os.environ, env):
+                path = dyn.state_path("agent-guard-dynamic-analysis:0123456789ab")
+            self.assertTrue(path.is_absolute(), (env, path))
+            self.assertEqual(path.name, "0123456789ab.json")
+            self.assertEqual(path.parent.parts[-2:], ("agent-guard", "dynamic"))
+
+    def test_xdg_state_home_is_used_without_localappdata(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = {k: v for k, v in os.environ.items() if k != "LOCALAPPDATA"}
+            env["XDG_STATE_HOME"] = d
+            with patch.dict(os.environ, env, clear=True):
+                path = dyn.state_path("agent-guard-dynamic-analysis:0123456789ab")
+            self.assertEqual(path, Path(d) / "agent-guard" / "dynamic" / "0123456789ab.json")
+
+
+class VolumeLockTests(_StateDir, unittest.TestCase):
+    def test_a_second_holder_waits_and_then_gives_up(self):
+        with dyn.volume_lock():
+            with self.assertRaises(RuntimeError) as cm:
+                with dyn.volume_lock(timeout=1):
+                    self.fail("got the lock twice")
+            self.assertIn("another dynamic analysis", str(cm.exception))
+        with dyn.volume_lock(timeout=1):
+            pass  # released after the first holder left
+
+    def test_the_lock_is_released_when_the_body_raises(self):
+        with self.assertRaises(KeyError):
+            with dyn.volume_lock():
+                raise KeyError("x")
+        with dyn.volume_lock(timeout=1):
+            pass
+
+    def test_run_holds_the_lock_from_the_build_to_the_end_of_the_container(self):
+        seen = []
+
+        def held(*_a, **_k):
+            try:
+                with dyn.volume_lock(timeout=0):
+                    seen.append("free")
+            except RuntimeError:
+                seen.append("held")
+
+        def build():
+            held()
+            return "agent-guard-dynamic-analysis:test"
+
+        def container(argv, **kw):
+            held()
+            return subprocess.CompletedProcess(argv, 1, "", "boom")
+
+        with patch.object(dyn._exe, "which", return_value="docker"), \
+             patch.object(dyn, "build_analysis_image", side_effect=build), \
+             patch.object(dyn, "run_bounded", side_effect=container), \
+             redirect_stdout(io.StringIO()):
+            self.assertEqual(dyn.run("npm", "is-number@7.0.0"), 2)
+        self.assertEqual(seen, ["held", "held"])
+        with dyn.volume_lock(timeout=1):
+            pass
+
+    def test_a_busy_lock_gives_no_verdict(self):
+        out = io.StringIO()
+        with patch.object(dyn._exe, "which", return_value="docker"), \
+             patch.object(dyn, "build_analysis_image",
+                          side_effect=AssertionError("must not build")), \
+             patch.object(dyn, "LOCK_TIMEOUT", 1), redirect_stdout(out):
+            with dyn.volume_lock():
+                self.assertEqual(dyn.run("npm", "is-number@7.0.0"), 2)
+        self.assertIn("NO VERDICT", out.getvalue())
+
+
+class BuildAnalysisImageTests(_StateDir, unittest.TestCase):
+    """Order of build_analysis_image with its Docker steps faked."""
+
+    IDS = {"dynamic-analysis": "a" * 64, "static-analysis": "b" * 64}
+
+    def _run(self, exists=True, state=True, loaded=True):
+        tag = dyn.analysis_image()
+        if state:
+            dyn.state_path(tag).parent.mkdir(parents=True, exist_ok=True)
+            dyn.state_path(tag).write_text(json.dumps(self.IDS), encoding="utf-8")
+        calls = []
+        loads = iter(self.IDS.values())
+        with patch.object(dyn, "_image_exists", return_value=exists), \
+             patch.object(dyn, "_loaded", return_value=loaded), \
+             patch.object(dyn, "_build_images", side_effect=lambda *a: calls.append("build")), \
+             patch.object(dyn, "_load_inner",
+                          side_effect=lambda *a: calls.append("load") or next(loads)), \
+             patch.object(dyn, "_cleanup",
+                          side_effect=lambda t, ids: calls.append(("cleanup", t, ids))), \
+             redirect_stdout(io.StringIO()):
+            self.assertEqual(dyn.build_analysis_image(), tag)
+        return tag, calls
+
+    def test_a_cache_hit_builds_nothing_but_still_cleans_up(self):
+        tag, calls = self._run()
+        self.assertEqual(calls, [("cleanup", tag, self.IDS)])
+
+    def test_any_miss_builds_loads_records_and_cleans_up(self):
+        for miss in ({"exists": False}, {"state": False}, {"loaded": False}):
+            with self.subTest(**miss):
+                tag = dyn.analysis_image()
+                dyn.state_path(tag).unlink(missing_ok=True)
+                tag, calls = self._run(**miss)
+                self.assertEqual(calls, ["build", "load", "load", ("cleanup", tag, self.IDS)])
+                self.assertEqual(json.loads(dyn.state_path(tag).read_text(encoding="utf-8")),
+                                 self.IDS)
+                self.assertEqual(sorted(p.name for p in self.state.iterdir()
+                                        if p.suffix == ".tmp"), [])
+
+    def test_the_state_is_written_only_after_both_loads(self):
+        tag = dyn.analysis_image()
+
+        def fail(ref, outer):
+            raise RuntimeError("load boom")
+
+        with patch.object(dyn, "_image_exists", return_value=False), \
+             patch.object(dyn, "_build_images"), patch.object(dyn, "_load_inner", side_effect=fail), \
+             patch.object(dyn, "_cleanup", side_effect=AssertionError("no cleanup")), \
+             redirect_stdout(io.StringIO()):
+            with self.assertRaises(RuntimeError):
+                dyn.build_analysis_image()
+        self.assertFalse(dyn.state_path(tag).exists())
+
+
+class CleanupTests(_StateDir, unittest.TestCase):
+    """_cleanup removes every older version and nothing of the current one."""
+
+    TAG = "agent-guard-dynamic-analysis:0123456789ab"
+    IDS = {"dynamic-analysis": "a" * 64, "static-analysis": "b" * 64}
+    DOCKER = ["agent-guard-dynamic-analysis:0123456789ab",
+              "agent-guard-dynamic-analysis:000000000000",
+              "agent-guard-dynamic-analysis:<none>",
+              "agent-guard-sandbox/dynamic-analysis:0123456789ab",
+              "agent-guard-sandbox/static-analysis:000000000000",
+              "agent-guard-dynamic-analysis-other:1",
+              "agent-guard-mcp-sandbox:ab2b925e8159",
+              "debian:13"]
+
+    def _cleanup(self, fail=()):
+        calls = []
+
+        def fake(argv, what, timeout=0):
+            calls.append(argv)
+            if argv[:2] == ["docker", "images"]:
+                return subprocess.CompletedProcess(argv, 0, "\n".join(self.DOCKER) + "\n", "")
+            rc = 1 if any(f in argv for f in fail) else 0
+            return subprocess.CompletedProcess(argv, rc, "", "boom" if rc else "")
+
+        self.state.mkdir(parents=True)
+        for name in ("0123456789ab.json", "000000000000.json", "x.tmp", "keep.txt"):
+            (self.state / name).write_text("{}", encoding="utf-8")
+        out = io.StringIO()
+        with patch.object(dyn, "_docker", side_effect=fake), redirect_stdout(out):
+            dyn._cleanup(self.TAG, self.IDS)
+        return calls, out.getvalue()
+
+    def test_older_docker_images_inner_copies_volume_images_and_states_go(self):
+        calls, _ = self._cleanup()
+        removed = [a[-1] for a in calls if a[:2] == ["docker", "rmi"]]
+        self.assertEqual(sorted(removed), ["agent-guard-dynamic-analysis:000000000000",
+                                           "agent-guard-sandbox/dynamic-analysis:0123456789ab",
+                                           "agent-guard-sandbox/static-analysis:000000000000"])
+        volume = [a for a in calls if a[:2] == ["docker", "run"]]
+        self.assertEqual(len(volume), 1)
+        argv = volume[0]
+        self.assertIn(f"{dyn.CACHE_VOLUME}:/var/lib/containers", argv)
+        self.assertIn(self.TAG, argv)
+        script = argv[-1]
+        for image_id in self.IDS.values():
+            self.assertIn(image_id, script)
+        self.assertIn("podman rmi", script)
+        self.assertIn("podman image prune -f", script)
+        self.assertEqual(sorted(p.name for p in self.state.iterdir()),
+                         ["0123456789ab.json", "keep.txt"])
+
+    def test_the_volume_script_keeps_exactly_the_current_ids(self):
+        calls, _ = self._cleanup()
+        script = next(a for a in calls if a[:2] == ["docker", "run"])[-1]
+        keep = "c" * 64
+        drop = "d" * 64
+        with tempfile.TemporaryDirectory() as d:
+            fake_bin = Path(d)
+            log = fake_bin / "log"
+            (fake_bin / "podman").write_text(
+                "#!/bin/sh\n"
+                f'echo "$*" >> "{log.as_posix()}"\n'
+                'case "$1 $2" in "images -a") '
+                f'printf "sha256:%s\\nsha256:%s\\nsha256:%s\\n" {self.IDS["dynamic-analysis"]} '
+                f'{drop} {self.IDS["static-analysis"]} ;; esac\n', encoding="utf-8")
+            (fake_bin / "podman").chmod(0o755)
+            sh = shutil.which("sh")
+            if sh is None:
+                self.skipTest("needs sh")
+            proc = subprocess.run([sh, "-c", f'PATH="{fake_bin.as_posix()}:$PATH"; {script}'],
+                                  capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            lines = log.read_text(encoding="utf-8").splitlines()
+        rmis = [line for line in lines if line.startswith("rmi")]
+        self.assertEqual(rmis, [f"rmi -f {drop}"])
+        self.assertNotIn(keep, "".join(lines))
+        self.assertIn("image prune -f", lines)
+
+    def test_inner_copies_stay_when_asked_for_the_release_scan(self):
+        with patch.dict(os.environ, {"AGENT_GUARD_KEEP_INNER_IMAGES": "1"}):
+            calls, _ = self._cleanup()
+        removed = [a[-1] for a in calls if a[:2] == ["docker", "rmi"]]
+        self.assertNotIn("agent-guard-sandbox/dynamic-analysis:0123456789ab", removed)
+        self.assertIn("agent-guard-sandbox/static-analysis:000000000000", removed)
+
+    def test_a_failed_removal_is_reported_and_never_raises(self):
+        calls, out = self._cleanup(fail=("agent-guard-dynamic-analysis:000000000000",))
+        self.assertIn("agent-guard-dynamic-analysis:000000000000", out)
+        self.assertIn("could not remove", out)
+        self.assertTrue([a for a in calls if a[:2] == ["docker", "run"]])
+
+
+class LoadInnerTests(unittest.TestCase):
+    def test_much_stderr_from_docker_save_does_not_block_the_load(self):
+        # docker save writes 1 MB to stderr before its stream; the load must
+        # still finish (stderr drained while the stream flows).
+        save = [sys.executable, "-c",
+                "import sys; sys.stderr.write('e' * 1048576); sys.stderr.flush(); "
+                "sys.stdout.write('tar'); sys.stdout.flush()"]
+        load = [sys.executable, "-c",
+                "import sys; sys.stdin.read(); print('Loaded'); print('" + "f" * 64 + "')"]
+        real = subprocess.Popen
+
+        def popen(argv, **kw):
+            return real(save if argv[:2] == ["docker", "save"] else load, **kw)
+
+        with patch.object(dyn.subprocess, "Popen", side_effect=popen), \
+             patch.object(dyn, "TIMEOUT", 30):
+            self.assertEqual(dyn._load_inner("x:1", "y:1"), "f" * 64)
 
 
 class AnalysisImageTagTests(unittest.TestCase):
