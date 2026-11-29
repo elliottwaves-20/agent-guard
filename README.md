@@ -622,7 +622,15 @@ output says so in a `LIMIT:` line. A failed or missing install or import phase, 
 completed phase without its `Files`, `DNS`, `Sockets` or `Commands` list, a
 result for another package or version, a timeout
 (`AGENT_GUARD_DYNAMIC_TIMEOUT`, default 1200 s) or missing Docker gives **no
-verdict**; `--no-dynamic` skips the stage knowingly and says so, and gives exit 2 unless `AGENT_GUARD_STATIC_ONLY=1`. The first run
+verdict**; `--no-dynamic` skips the stage knowingly and says so, and gives exit 2 unless `AGENT_GUARD_STATIC_ONLY=1`.
+Only one dynamic analysis runs at a time: a second one waits for the lock
+(`agent-guard/dynamic/volume.lock` under `%LOCALAPPDATA%`, else
+`$XDG_STATE_HOME` or `~/.local/state`) up to `AGENT_GUARD_DYNAMIC_TIMEOUT` and
+then gives no verdict. After each build or cache hit agent-guard removes older
+`agent-guard-dynamic-analysis` images, the Docker copies of the inner sandbox
+images (they stay in the cache volume; `AGENT_GUARD_KEEP_INNER_IMAGES=1` keeps
+the current ones, for an image scan) and every other image in the volume; a
+removal that fails is reported and does not change the verdict. The first run
 pulls the image and fills the cache (about 2–3 minutes) and builds the local
 `runsc` layer once, which needs access to gVisor's APT repository on
 `storage.googleapis.com`; a failed build gives no verdict. Later runs of small

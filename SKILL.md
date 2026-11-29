@@ -453,6 +453,9 @@ Notes the agent must respect:
   and a privileged container for gVisor. The first run takes a few minutes:
   it pulls the image and builds a local copy with the pinned gVisor `runsc`
   (needs `storage.googleapis.com`; a failed build is no verdict).
+  Only one dynamic analysis runs at a time; a second one waits up to
+  `AGENT_GUARD_DYNAMIC_TIMEOUT` and then gives no verdict (run scans one
+  after the other, not in parallel).
   `--no-dynamic` and `--allow-host` follow the same rules as for MCP scans:
   only with the user's explicit consent.
 - GuardDog `capability-*` findings are informational (nearly every library

@@ -941,7 +941,6 @@ class CleanupTests(_StateDir, unittest.TestCase):
     def test_the_volume_script_keeps_exactly_the_current_ids(self):
         calls, _ = self._cleanup()
         script = next(a for a in calls if a[:2] == ["docker", "run"])[-1]
-        keep = "c" * 64
         drop = "d" * 64
         with tempfile.TemporaryDirectory() as d:
             fake_bin = Path(d)
@@ -956,13 +955,16 @@ class CleanupTests(_StateDir, unittest.TestCase):
             sh = shutil.which("sh")
             if sh is None:
                 self.skipTest("needs sh")
-            proc = subprocess.run([sh, "-c", f'PATH="{fake_bin.as_posix()}:$PATH"; {script}'],
+            # A function, not PATH: a Windows path ("C:/...") would split PATH at its colon.
+            fake = (fake_bin / "podman").as_posix()
+            proc = subprocess.run([sh, "-c", f'podman() {{ sh "{fake}" "$@"; }}; {script}'],
                                   capture_output=True, text=True, timeout=60)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             lines = log.read_text(encoding="utf-8").splitlines()
         rmis = [line for line in lines if line.startswith("rmi")]
         self.assertEqual(rmis, [f"rmi -f {drop}"])
-        self.assertNotIn(keep, "".join(lines))
+        for image_id in self.IDS.values():
+            self.assertFalse([line for line in rmis if image_id in line], image_id)
         self.assertIn("image prune -f", lines)
 
     def test_inner_copies_stay_when_asked_for_the_release_scan(self):

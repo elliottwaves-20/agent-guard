@@ -26,17 +26,25 @@ nothing worth stealing); what it contacts is what this stage reports.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
 import subprocess
 import tempfile
+import threading
+import time
 import uuid
 import zipfile
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 import _egress
 import _exe
@@ -75,6 +83,9 @@ SANDBOX_BUILDS = ("dynamic-analysis", "static-analysis")
 # /usr/local/bin/analyze), so every lookup goes there. Re-check on an image bump.
 SANDBOX_RESOLVERS = frozenset({"8.8.8.8", "8.8.4.4"})
 TIMEOUT = int(os.environ.get("AGENT_GUARD_DYNAMIC_TIMEOUT", "1200"))
+# A second analysis waits this long for the volume lock of a running one
+# (build, load and analysis share CACHE_VOLUME), then gives no verdict.
+LOCK_TIMEOUT = TIMEOUT
 
 ECOSYSTEMS = ("npm", "pypi")
 REGISTRY_HOSTS = {
@@ -346,10 +357,72 @@ def analysis_image(image_dir: Path | None = None) -> str:
     return f"{DOCKER_IMAGE}:{h.hexdigest()[:12]}"
 
 
+def _state_dir() -> Path:
+    """LOCALAPPDATA, else XDG_STATE_HOME, else ~/.local/state; an empty or
+    relative value is skipped, so the state never lands in the working dir."""
+    for name in ("LOCALAPPDATA", "XDG_STATE_HOME"):
+        value = os.environ.get(name, "")
+        if value and Path(value).is_absolute():
+            return Path(value) / "agent-guard" / "dynamic"
+    return Path.home() / ".local" / "state" / "agent-guard" / "dynamic"
+
+
 def state_path(tag: str) -> Path:
     """Where the podman IDs of the inner images loaded for `tag` are recorded."""
-    base = Path(os.environ.get("LOCALAPPDATA", Path.home() / ".local" / "state"))
-    return base / "agent-guard" / "dynamic" / f"{tag.rsplit(':', 1)[1]}.json"
+    return _state_dir() / f"{tag.rsplit(':', 1)[1]}.json"
+
+
+class _LockError(RuntimeError):
+    """The volume lock could not be taken (busy or unusable)."""
+
+
+def _try_lock(fh) -> bool:
+    """One non-blocking attempt on byte 0 of `fh`. The lock belongs to this
+    open file (msvcrt / flock), so a second open in the same process waits too."""
+    try:
+        if os.name == "nt":
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _unlock(fh):
+    if os.name == "nt":
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def volume_lock(timeout: float | None = None):
+    """Hold the lock on CACHE_VOLUME and the state files; another holder is
+    waited for up to `timeout` seconds (default LOCK_TIMEOUT), then _LockError."""
+    timeout = LOCK_TIMEOUT if timeout is None else timeout
+    path = _state_dir() / "volume.lock"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(path, "a+b")
+    except OSError as exc:
+        raise _LockError(f"could not open the lock file {path} ({exc})") from exc
+    try:
+        deadline = time.monotonic() + timeout
+        while not _try_lock(fh):
+            if time.monotonic() >= deadline:
+                raise _LockError(f"another dynamic analysis holds {path} "
+                                 f"(waited {timeout}s); try again when it has finished")
+            time.sleep(0.2)
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError):  # closing the file releases it too
+                _unlock(fh)
+    finally:
+        fh.close()
 
 
 def _inner_refs(tag: str) -> dict:
@@ -413,18 +486,24 @@ def _load_inner(ref: str, outer: str) -> str:
                                 stderr=subprocess.PIPE)
     except OSError as exc:
         raise RuntimeError(f"docker save {ref} failed ({exc})") from exc
+    # Drain save's stderr while the stream flows: a full stderr pipe would
+    # stop `docker save` and with it the load.
+    save_errs = []
+    drain = threading.Thread(target=lambda: save_errs.append(save.stderr.read()), daemon=True)
+    drain.start()
     try:
         load = subprocess.Popen(run_argv, stdin=save.stdout, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE)
     except OSError as exc:
         save.kill()
         save.wait()
+        drain.join(timeout=60)
+        save.stderr.close()
         raise RuntimeError(f"loading {ref} into podman failed ({exc})") from exc
     finally:
         save.stdout.close()  # only `load` reads the stream; lets save stop if load dies
     try:
         out, err = load.communicate(timeout=TIMEOUT)
-        save_err = save.stderr.read()
         save_rc = save.wait(timeout=60)
     except subprocess.TimeoutExpired as exc:
         load.kill()
@@ -433,7 +512,9 @@ def _load_inner(ref: str, outer: str) -> str:
         save.wait()
         raise RuntimeError(f"loading {ref} into podman timed out after {exc.timeout}s") from exc
     finally:
+        drain.join(timeout=60)
         save.stderr.close()
+    save_err = save_errs[0] if save_errs else b""
     text = lambda b: b.decode("utf-8", errors="replace").strip()[-1000:]
     if save_rc != 0:
         raise RuntimeError(f"docker save {ref} failed (exit {save_rc}): {text(save_err)}")
@@ -467,32 +548,115 @@ def _loaded(outer: str, ids: dict) -> bool:
     raise RuntimeError(f"podman image check failed (exit {proc.returncode}): {_tail(proc)}")
 
 
+def _image_exists(ref: str) -> bool:
+    return _docker(["docker", "image", "inspect", ref], "docker image inspect",
+                   timeout=60).returncode == 0
+
+
+def _write_state(path: Path, ids: dict):
+    """Write the state through a temp file of its own, then replace atomically."""
+    tmp = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.stem + ".", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(ids, indent=2, sort_keys=True) + "\n")
+        os.replace(tmp, path)
+    except OSError as exc:
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+        raise RuntimeError(f"could not write {path} ({exc})") from exc
+
+
+def _volume_cleanup_script(keep: dict) -> str:
+    """Runs inside the outer image: remove every image from the volume whose
+    ID is not in `keep`, then dangling layers. Exit 1 if anything failed."""
+    ids = sorted(keep.values())
+    if not ids or not all(_PODMAN_ID.fullmatch(i) for i in ids):
+        raise ValueError("only podman IDs may reach the cleanup script")
+    return ("rc=0; list=$(podman images -a -q --no-trunc) || exit 1; "
+            "for i in $(printf '%s\\n' $list | sed 's/^sha256://' | sort -u); do "
+            f"case \"$i\" in {'|'.join(ids)}) continue ;; esac; "
+            "podman rmi -f \"$i\" >/dev/null || rc=1; done; "
+            "podman image prune -f >/dev/null || rc=1; exit $rc")
+
+
+def _cleanup(tag: str, ids: dict):
+    """Remove what an older version or an interrupted run left behind: other
+    `DOCKER_IMAGE` tags and the inner Docker copies (kept for the release
+    image scan with AGENT_GUARD_KEEP_INNER_IMAGES=1, only those of `tag`),
+    every image in CACHE_VOLUME but `ids`, and other state files. A failure is
+    reported and never raised: the current version stays usable."""
+    def warn(what, detail=""):
+        print(f"  [WARN] could not remove {what}{': ' + detail if detail else ''}")
+
+    keep_inner = os.environ.get("AGENT_GUARD_KEEP_INNER_IMAGES") == "1"
+    current_inner = set(_inner_refs(tag).values())
+    refs = []
+    try:
+        listed = _docker(["docker", "images", "--format", "{{.Repository}}:{{.Tag}}"],
+                         "docker images", timeout=120)
+    except RuntimeError as exc:
+        warn("older analysis images", str(exc))
+    else:
+        if listed.returncode == 0:
+            refs = listed.stdout.split()
+        else:
+            warn("older analysis images", _tail(listed))
+    for ref in refs:
+        repo, _, ver = ref.rpartition(":")
+        old_outer = repo == DOCKER_IMAGE and ver != "<none>" and ref != tag
+        inner = (repo.startswith("agent-guard-sandbox/") and ver != "<none>"
+                 and not (keep_inner and ref in current_inner))
+        if not (old_outer or inner):
+            continue
+        try:
+            proc = _docker(["docker", "rmi", ref], f"docker rmi {ref}", timeout=300)
+            if proc.returncode != 0:
+                warn(ref, _tail(proc))
+        except RuntimeError as exc:
+            warn(ref, str(exc))
+    try:
+        proc = _docker(["docker", "run", "--rm", "--privileged",
+                        "-v", f"{CACHE_VOLUME}:/var/lib/containers", tag,
+                        "sh", "-c", _volume_cleanup_script(ids)],
+                       "podman image cleanup", timeout=600)
+        if proc.returncode != 0:
+            warn(f"older images in the volume {CACHE_VOLUME}", _tail(proc))
+    except (RuntimeError, ValueError) as exc:
+        warn(f"older images in the volume {CACHE_VOLUME}", str(exc))
+    current = state_path(tag)
+    try:
+        leftovers = [p for p in current.parent.iterdir()
+                     if p.suffix in (".json", ".tmp") and p != current]
+    except OSError as exc:
+        warn(f"old state files in {current.parent}", str(exc))
+        leftovers = []
+    for p in leftovers:
+        try:
+            p.unlink()
+        except OSError as exc:
+            warn(str(p), str(exc))
+
+
 def build_analysis_image() -> str:
     """Build the analysis image and its inner images unless present, load the
     inner ones into CACHE_VOLUME and record their podman IDs (state_path).
+    A cache hit needs the outer image in Docker, a valid state and every
+    recorded ID in the volume; on a miss everything is built and loaded again.
+    Older versions are removed afterwards (_cleanup), on a hit as well.
     Every failure raises RuntimeError, which run() turns into NO VERDICT."""
     tag = analysis_image()
     inner = _inner_refs(tag)
-    built = False
-    for ref in (tag, *inner.values()):
-        if _docker(["docker", "image", "inspect", ref], "docker image inspect",
-                   timeout=60).returncode != 0:
-            _build_images(tag, inner)
-            built = True
-            break
     path = state_path(tag)
-    ids = None if built else _read_state(path)
-    if ids is not None and _loaded(tag, ids):
-        return tag
-    print("  loading the sandbox images into podman (one-time, a few minutes)...")
-    ids = {name: _load_inner(ref, tag) for name, ref in inner.items()}
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(ids, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
-    except OSError as exc:
-        raise RuntimeError(f"could not write {path} ({exc})") from exc
+    ids = _read_state(path) if _image_exists(tag) else None
+    if ids is None or not _loaded(tag, ids):
+        _build_images(tag, inner)
+        print("  loading the sandbox images into podman (one-time, a few minutes)...")
+        ids = {name: _load_inner(ref, tag) for name, ref in inner.items()}
+        _write_state(path, ids)
+    _cleanup(tag, ids)
     return tag
 
 
@@ -568,6 +732,16 @@ def run(ecosystem: str, spec: str, allow_hosts=()) -> int:
         _egress.parse_allow(allow_hosts)
     except ValueError as exc:
         return _no_verdict(str(exc))
+    # One analysis at a time owns CACHE_VOLUME and the state files: from the
+    # build to the end of the analysis container.
+    try:
+        with volume_lock(LOCK_TIMEOUT):
+            return _run_locked(ecosystem, spec, allow_hosts)
+    except _LockError as exc:
+        return _no_verdict(str(exc))
+
+
+def _run_locked(ecosystem: str, spec: str, allow_hosts) -> int:
     try:
         image = build_analysis_image()
     except (OSError, RuntimeError) as exc:

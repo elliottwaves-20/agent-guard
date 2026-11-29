@@ -15,6 +15,17 @@
   images carry the Debian, Ubuntu, Alpine and Node.js releases named in the
   pins. Sizes: analysis image 740 MB, dynamic sandbox 3.19 GB, static sandbox
   284 MB (before: 944 MB, 4.63 GB, 381 MB).
+- Dynamic analysis storage (#30, in progress): one analysis at a time holds a
+  lock on the cache volume and the state files, from the image build to the
+  end of the analysis container; a second one waits up to
+  `AGENT_GUARD_DYNAMIC_TIMEOUT` and then gives no verdict. After every build
+  or cache hit, older `agent-guard-dynamic-analysis` images, the Docker copies
+  of the inner sandbox images (they live on in the volume; keep the current
+  ones with `AGENT_GUARD_KEEP_INNER_IMAGES=1` for an image scan), every other
+  image in the volume and old state files are removed. A failed removal is
+  reported and never changes the verdict. The state directory falls back to
+  `XDG_STATE_HOME`, then `~/.local/state`, when `LOCALAPPDATA` is empty or
+  relative.
 
 ## 0.6.2 - 2026-11-28
 
