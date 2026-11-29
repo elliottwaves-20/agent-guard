@@ -153,6 +153,28 @@ class CheckTests(unittest.TestCase):
         self.assertIn("[UPDATE] npm (analysis sandboxes) 12.9.0 can be pinned", out)
         self.assertIn("[WAIT] AWS CLI (dynamic sandbox) 2.99.0 released", out)
 
+    def test_npm_sees_every_release_of_the_pinned_line(self):
+        # latest/next tags alone would hide a pinnable 12.x behind a fresh one.
+        major = cip.parse_version(cip.PACKAGES["npm"][1])[0]
+        answers = [rel(f"v{major}.99.1", 1), rel(f"v{major}.99.0", 10),
+                   rel("libnpmpack-v9.1.16", 1), rel(f"v{major - 1}.99.9", 1),
+                   rel(f"v{major + 1}.0.0", 1)]
+        with unittest.mock.patch.object(cip, "_get_json", return_value=answers):
+            found = cip.fetch_package_releases("npm")
+        self.assertEqual([r["tag_name"] for r in found], [f"v{major}.99.1", f"v{major}.99.0"])
+        rc, out = self.run_check(lambda repo: [rel(cip.SCANNERS[repo][1], 30)],
+                                 fetch_package=lambda n: found if n == "npm"
+                                 else current_package(n), actionable=True)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"[UPDATE] npm (analysis sandboxes) {major}.99.0 can be pinned", out)
+
+    def test_awscli_pinned_at_the_newest_tag_is_up_to_date(self):
+        pinned = cip.PACKAGES["awscli"][1]
+        tags = [{"name": pinned, "commit": {"sha": "a" * 40}},
+                {"name": "1.99.0", "commit": {"sha": "b" * 40}}]
+        with unittest.mock.patch.object(cip, "_get_json", return_value=tags):
+            self.assertEqual(cip.fetch_package_releases("awscli"), [])
+
     def test_a_package_check_that_fails_exits_two(self):
         def fetch_package(name):
             raise OSError("offline")
@@ -349,11 +371,11 @@ class LivePinContractTests(unittest.TestCase):
         for name, (_display, pinned) in cip.PACKAGES.items():
             with self.subTest(package=name):
                 releases = cip.fetch_package_releases(name)
-                self.assertGreater(len(releases), 0)
+                self.assertIsInstance(releases, list)  # empty: the pin is the newest
                 for r in releases:
                     version = cip.parse_version(r["tag_name"])
                     self.assertIsNotNone(version, r)
-                    self.assertGreaterEqual(version, cip.parse_version(pinned), r)
+                    self.assertEqual(version[0], cip.parse_version(pinned)[0], r)
                     self.assertIsNotNone(cip._parse_time(r["published_at"]), r)
 
     def test_github_releases_match_contract_including_uv(self):

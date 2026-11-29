@@ -146,21 +146,17 @@ def fetch_package_releases(name: str) -> list:
     """Releases of a PACKAGES entry in the shape of GitHub releases (tag_name,
     published_at), only of the pinned major line and newer.
 
-    npm: the registry's dist-tags `latest` and `next-<pinned major>`, dated by
-    npm/cli's GitHub release of that version. AWS CLI v2 has no GitHub
-    releases: the newest tags of aws/aws-cli, dated by their commit."""
+    npm: every release of the pinned major among npm/cli's newest 100 GitHub
+    releases (the others there are its workspace libraries and older lines).
+    AWS CLI v2 has no GitHub releases: the newest tags of aws/aws-cli, dated
+    by their commit (the release automation's commit; a tag carries no date)."""
     major = parse_version(PACKAGES[name][1])[0]
     if name == "npm":
-        tags = _get_json("https://registry.npmjs.org/-/package/npm/dist-tags")
-        versions = {tags.get("latest"), tags.get(f"next-{major}")} - {None}
-        out = []
-        for v in sorted(versions):
-            if (parse_version(v) or (0,))[0] < major:
-                continue
-            r = _get_json(f"https://api.github.com/repos/npm/cli/releases/tags/v{v}", _GITHUB)
-            out.append({"tag_name": v, "published_at": r.get("published_at"),
-                        "prerelease": bool(r.get("prerelease")), "draft": bool(r.get("draft"))})
-        return out
+        releases = _get_json("https://api.github.com/repos/npm/cli/releases?per_page=100",
+                             _GITHUB)
+        if not isinstance(releases, list):
+            raise ValueError(f"unexpected answer: {str(releases)[:200]}")
+        return [r for r in releases if (parse_version(r.get("tag_name", "")) or (0,))[0] == major]
     if name == "awscli":
         tags = _get_json("https://api.github.com/repos/aws/aws-cli/tags?per_page=30", _GITHUB)
         pinned = parse_version(PACKAGES[name][1])
@@ -173,8 +169,9 @@ def fetch_package_releases(name: str) -> list:
                           _GITHUB)
             out.append({"tag_name": t["name"], "published_at": c["commit"]["committer"]["date"],
                         "prerelease": False, "draft": False})
-        return out or [{"tag_name": PACKAGES[name][1], "published_at": None,
-                        "prerelease": False, "draft": False}]
+        if not tags:
+            raise ValueError("aws/aws-cli lists no tags")
+        return out
     raise ValueError(f"no release source for {name!r}")
 
 

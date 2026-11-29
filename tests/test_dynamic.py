@@ -630,7 +630,7 @@ class RunTests(unittest.TestCase):
         self.assertIn('iifname "cni-analysis" counter drop comment "host"', rules)
         self.assertIn('iifname "cni-analysis" meta nfproto ipv6 counter drop comment "ipv6"', rules)
         self.assertIn("ip saddr != 172.16.16.0/24 counter drop", rules)
-        # Every drop comes before the one accept of the sandbox's way out.
+        # Every drop comes before the one accept of the way out of the sandbox.
         accept = rules.index('counter accept comment "egress"')
         for comment, _net in dyn.BLOCKED_NETWORKS:
             self.assertLess(rules.index(f'comment "{comment}"'), accept)
@@ -1122,7 +1122,7 @@ class CleanupTests(_StateDir, unittest.TestCase):
         for image_id in self.IDS.values():
             self.assertIn(image_id, script)
         self.assertIn("podman rmi", script)
-        self.assertIn("podman image prune -f", script)
+        self.assertNotIn("prune", script)  # would also take a kept image without a tag
         self.assertEqual(sorted(p.name for p in self.state.iterdir()),
                          ["0123456789ab.json", "keep.txt"])
 
@@ -1137,8 +1137,9 @@ class CleanupTests(_StateDir, unittest.TestCase):
                 "#!/bin/sh\n"
                 f'echo "$*" >> "{log.as_posix()}"\n'
                 'case "$1 $2" in "images -a") '
-                f'printf "sha256:%s\\nsha256:%s\\nsha256:%s\\n" {self.IDS["dynamic-analysis"]} '
-                f'{drop} {self.IDS["static-analysis"]} ;; esac\n', encoding="utf-8")
+                f'printf "sha256:%s\\nsha256:%s\\nsha256:%s\\nsha256:%s\\n" '
+                f'{self.IDS["dynamic-analysis"]} {drop} {self.IDS["static-analysis"]} {drop} '
+                ';; esac\n', encoding="utf-8")
             (fake_bin / "podman").chmod(0o755)
             sh = shutil.which("sh")
             if sh is None:
@@ -1153,7 +1154,7 @@ class CleanupTests(_StateDir, unittest.TestCase):
         self.assertEqual(rmis, [f"rmi -f {drop}"])
         for image_id in self.IDS.values():
             self.assertFalse([line for line in rmis if image_id in line], image_id)
-        self.assertIn("image prune -f", lines)
+        self.assertFalse([line for line in lines if "prune" in line], lines)
 
     def test_inner_copies_stay_when_asked_for_the_release_scan(self):
         with patch.dict(os.environ, {"AGENT_GUARD_KEEP_INNER_IMAGES": "1"}):

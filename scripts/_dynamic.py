@@ -475,7 +475,7 @@ def _build_images(tag: str, inner: dict):
 # the volume, then print the podman ID (config digest) of the loaded image.
 _LOAD_SCRIPT = ('set -eu; podman load -q > /tmp/load.out; cat /tmp/load.out >&2; '
                 'n=$(sed -n "s/^Loaded image: //p" /tmp/load.out); '
-                '[ -n "$n" ] && [ "$(printf "%s\\n" "$n" | wc -l)" -eq 1 ]; '
+                '[ -n "$n" ] && [ "$(grep -c "^Loaded image: " /tmp/load.out)" -eq 1 ]; '
                 'podman image inspect --format "{{.Id}}" "$n"')
 _PODMAN_ID = re.compile(r"[0-9a-f]{64}")
 
@@ -574,15 +574,18 @@ def _write_state(path: Path, ids: dict):
 
 def _volume_cleanup_script(keep: dict) -> str:
     """Runs inside the outer image: remove every image from the volume whose
-    ID is not in `keep`, then dangling layers. Exit 1 if anything failed."""
+    ID is not in `keep` (`images -a` lists dangling ones too). No `podman
+    image prune`: it would also take a kept image that lost its last tag.
+    Exit 1 if anything failed."""
     ids = sorted(keep.values())
     if not ids or not all(_PODMAN_ID.fullmatch(i) for i in ids):
         raise ValueError("only podman IDs may reach the cleanup script")
-    return ("rc=0; list=$(podman images -a -q --no-trunc) || exit 1; "
-            "for i in $(printf '%s\\n' $list | sed 's/^sha256://' | sort -u); do "
-            f"case \"$i\" in {'|'.join(ids)}) continue ;; esac; "
-            "podman rmi -f \"$i\" >/dev/null || rc=1; done; "
-            "podman image prune -f >/dev/null || rc=1; exit $rc")
+    # A marker file per ID skips the repeats of an image with several tags.
+    return ("rc=0; list=$(podman images -a -q --no-trunc) || exit 1; seen=$(mktemp -d); "
+            "for i in $list; do i=${i#sha256:}; "
+            "[ -e $seen/$i ] && continue; : > $seen/$i; "
+            f"case $i in {'|'.join(ids)}) continue ;; esac; "
+            "podman rmi -f $i >/dev/null || rc=1; done; rm -rf $seen; exit $rc")
 
 
 def _cleanup(tag: str, ids: dict):
@@ -753,8 +756,8 @@ def runsc_check(floor: str) -> str:
     return "\n".join([
         # The exit code of runsc counts: a crashing runsc that still printed
         # a version line is no usable runtime.
-        "if ! runsc_out=$(runsc --version 2>&1); then v=; else",
-        "  v=$(printf '%s\\n' \"$runsc_out\" | sed -n 's/^runsc version release-//p'); fi",
+        "if ! runsc --version >/dev/null 2>&1; then v=; else",
+        "  v=$(runsc --version 2>&1 | sed -n 's/^runsc version release-//p'); fi",
         'case "$v" in ""|*[!0-9.]*|.*|*.|*..*) v_ok=0 ;; *) v_ok=1 ;; esac',
         # sort -V -C succeeds only when floor <= v (already in version order).
         f'if [ "$v_ok" != 1 ] || ! {{ echo {floor}; echo "$v"; }} | sort -V -C; then',
