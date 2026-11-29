@@ -206,34 +206,67 @@ class AnalysisImageBuildTests(unittest.TestCase):
         self.assertEqual(dyn.build_analysis_image(), self.tag)
         self.assertEqual(json.loads(path.read_text(encoding="utf-8")), real)
 
+    def _plant_leftovers(self):
+        """Leftovers of an older version, all with an image ID of their own: a
+        Docker image under our outer and inner names, the same image in the
+        volume and an old state file. Returns (podman ID, Docker refs, state)."""
+        old = "000000000000"
+        refs = [f"{dyn.DOCKER_IMAGE}:{old}", f"agent-guard-sandbox/static-analysis:{old}"]
+        dockerfile = f"FROM {self.tag}\nLABEL agent-guard-test=leftover-{uuid.uuid4().hex}\n"
+        subprocess.run(["docker", "build", "-q", "-t", refs[0], "-t", refs[1], "-"],
+                       input=dockerfile, text=True, capture_output=True, check=True, timeout=300)
+        for ref in refs:
+            self.addCleanup(subprocess.run, ["docker", "rmi", "-f", ref], capture_output=True,
+                            timeout=120)
+        extra = dyn._load_inner(refs[1], self.tag)
+        self.addCleanup(subprocess.run, ["docker", "run", "--rm", "--privileged", "-v",
+                                         f"{dyn.CACHE_VOLUME}:/var/lib/containers", self.tag,
+                                         "podman", "rmi", "-f", extra],
+                        capture_output=True, timeout=300)
+        old_state = dyn.state_path(self.tag).with_name(f"{old}.json")
+        old_state.write_text(dyn.state_path(self.tag).read_text(encoding="utf-8"),
+                             encoding="utf-8")
+        self.addCleanup(old_state.unlink, missing_ok=True)
+        return extra, refs, old_state
+
+    def _assert_only_the_current_version(self, real, extra, old_state):
+        docker = subprocess.run(["docker", "images", "--format", "{{.Repository}}:{{.Tag}}"],
+                                capture_output=True, text=True, check=True,
+                                timeout=60).stdout.split()
+        self.assertEqual([r for r in docker if r.startswith(f"{dyn.DOCKER_IMAGE}:")], [self.tag])
+        self.assertEqual([r for r in docker if r.startswith("agent-guard-sandbox/")], [])
+        listed = self._outer("podman", "images", "-a", "--no-trunc", "--format",
+                             "{{.ID}} {{.Repository}}:{{.Tag}}", volume=True).splitlines()
+        ids = {line.split()[0].removeprefix("sha256:") for line in listed}
+        self.assertEqual(ids, set(real.values()))
+        self.assertNotIn(extra, ids)
+        self.assertFalse([line for line in listed if "000000000000" in line], listed)
+        self.assertFalse(old_state.exists())
+        self.assertEqual(json.loads(dyn.state_path(self.tag).read_text(encoding="utf-8")), real)
+
     def test_a_new_load_removes_older_images_and_state(self):
-        # Leftovers of an older version: Docker tags under our names, an extra
-        # image in the volume and an old state file (all made from a small image).
-        small = "agent-guard-sandbox/static-analysis:" + self.tag.rsplit(":", 1)[1]
-        old_tags = ["agent-guard-dynamic-analysis:000000000000",
-                    "agent-guard-sandbox/static-analysis:000000000000"]
-        for old in old_tags:
-            subprocess.run(["docker", "tag", small, old], check=True, timeout=60)
-        extra = dyn._load_inner(old_tags[1], self.tag)
         path = dyn.state_path(self.tag)
         real = json.loads(path.read_text(encoding="utf-8"))
-        old_state = path.with_name("000000000000.json")
-        old_state.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+        extra, _, old_state = self._plant_leftovers()
+        self.assertNotIn(extra, real.values())
         path.unlink()
 
         self.assertEqual(dyn.build_analysis_image(), self.tag)
+        self._assert_only_the_current_version(real, extra, old_state)
 
-        docker = subprocess.run(["docker", "images", "--format", "{{.Repository}}:{{.Tag}}"],
-                                capture_output=True, text=True, check=True, timeout=60).stdout.split()
-        for old in old_tags:
-            self.assertNotIn(old, docker)
-        for ref in (self.tag, *dyn._inner_refs(self.tag).values()):
-            self.assertIn(ref, docker)
-        listed = set(self._outer("podman", "images", "-q", "--no-trunc", volume=True).split())
-        self.assertEqual(listed, {f"sha256:{i}" for i in real.values()})
-        self.assertNotEqual(extra, "")
-        self.assertFalse(old_state.exists())
-        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), real)
+    def test_a_cache_hit_still_removes_leftovers_of_an_interrupted_run(self):
+        # State and volume are current (cache hit); an earlier run stopped
+        # after writing the state but before its cleanup.
+        real = json.loads(dyn.state_path(self.tag).read_text(encoding="utf-8"))
+        extra, _, old_state = self._plant_leftovers()
+        self.assertNotIn(extra, real.values())
+        leftover_inner = f"agent-guard-sandbox/dynamic-analysis:{self.tag.rsplit(':', 1)[1]}"
+        subprocess.run(["docker", "tag", self.tag, leftover_inner], check=True, timeout=60)
+        self.addCleanup(subprocess.run, ["docker", "rmi", leftover_inner], capture_output=True,
+                        timeout=120)
+
+        self.assertEqual(dyn.build_analysis_image(), self.tag)
+        self._assert_only_the_current_version(real, extra, old_state)
 
 
 @unittest.skipUnless(os.environ.get("AGENT_GUARD_INTEGRATION") == "1",
