@@ -757,6 +757,112 @@ class AnalysisImageTagTests(unittest.TestCase):
         key = (dyn.IMAGE_DIR / "gvisor.key").read_bytes()
         self.assertEqual(hashlib.sha256(key).hexdigest(), args["GVISOR_KEY_SHA256"])
 
+    def _text(self, name):
+        return (dyn.IMAGE_DIR / name).read_text(encoding="utf-8")
+
+    @staticmethod
+    def _runs(text):
+        """Every RUN instruction with its continuation lines joined."""
+        joined = re.sub(r"\\\s*\n", " ", text)
+        return [m.group(1) for m in re.finditer(r"^\s*RUN\s+(.*)$", joined, re.M | re.I)]
+
+    def test_go_modules_are_checked_in_and_built_read_only(self):
+        for name in ("go.mod", "go.sum"):
+            self.assertTrue((dyn.IMAGE_DIR / name).is_file(), name)
+        self.assertIn("github.com/ossf/package-analysis", self._text("go.mod").splitlines()[0])
+        for name in ("Dockerfile", "sandbox-static.Dockerfile"):
+            text = self._text(name)
+            self.assertNotRegex(text, r"\bgo (get|mod tidy)\b", name)
+            self.assertNotIn("gomod", text, name)
+            self.assertIn("COPY --from=imagefiles go.mod go.sum ./", text, name)
+            builds = [r for r in self._runs(text) if "go build" in r]
+            self.assertTrue(builds, name)
+            for run in builds:
+                for cmd in re.findall(r"go build[^&;]*", run):
+                    self.assertIn("-mod=readonly", cmd, f"{name}: {cmd}")
+
+    def test_no_download_in_the_build_goes_unchecked(self):
+        dynamic = self._text("sandbox-dynamic.Dockerfile")
+        for gone in ("trusted.gpg.d", "dpkg -i", "nodesource", "packages.microsoft.com",
+                     "pkgs.k8s.io", "powershell", "kubectl", "composer", "php", "ruby",
+                     "erb", "bun", "golang", "GOLANG_IMAGE"):
+            self.assertNotRegex(dynamic, rf"(?i)\b{re.escape(gone)}\b", gone)
+        for name in self.FILES:
+            for run in self._runs(self._text(name)):
+                # Downloads are checked against a pinned sha256 in the same RUN.
+                if re.search(r"\b(curl|wget)\b", run):
+                    self.assertIn("sha256sum -c", run, f"{name}: {run[:120]}")
+
+    def test_node_comes_from_the_pinned_glibc_image(self):
+        image = _pins.ANALYSIS_NODE_IMAGE
+        self.assertRegex(image, r"^node:\d+\.\d+\.\d+-bookworm-slim@sha256:[0-9a-f]{64}$")
+        self.assertTrue(image.startswith(f"node:{_pins.ANALYSIS_NODE_VERSION}-"), image)
+        self.assertEqual(dyn.build_args()["NODE_IMAGE"], image)
+        dynamic = self._text("sandbox-dynamic.Dockerfile")
+        self.assertRegex(dynamic, r"(?m)^FROM \$\{NODE_IMAGE\} AS node$")
+        self.assertIn("COPY --from=node /usr/local/bin/node /usr/local/bin/node", dynamic)
+
+    def test_install_scripts_are_allowed_only_in_the_final_stage(self):
+        dynamic = self._text("sandbox-dynamic.Dockerfile")
+        final = dynamic.rindex("FROM scratch")
+        self.assertNotRegex(dynamic, r"npm config set|\.npmrc")
+        for m in re.finditer(r"(?i)dangerously.allow.all.scripts", dynamic):
+            self.assertGreater(m.start(), final, "allowed before the final stage")
+        allow = "ENV NPM_CONFIG_DANGEROUSLY_ALLOW_ALL_SCRIPTS=true"
+        self.assertEqual(dynamic.count(allow), 1)
+        self.assertGreater(dynamic.index(allow), final)
+        for name in ("sandbox-dynamic.Dockerfile", "sandbox-static.Dockerfile"):
+            for run in self._runs(self._text(name)):
+                for cmd in re.findall(r"npm (?:install|ci)\b[^&;]*", run):
+                    self.assertIn("--ignore-scripts", cmd, f"{name}: {cmd}")
+
+    def test_package_caches_do_not_stay_in_the_layers(self):
+        for name in self.FILES:
+            for run in self._runs(self._text(name)):
+                if "apt-get install" in run:
+                    self.assertIn("rm -rf /var/lib/apt/lists/*", run, f"{name}: {run[:120]}")
+                if re.search(r"\bpip install\b", run):
+                    self.assertIn("--no-cache-dir", run, f"{name}: {run[:120]}")
+        self.assertFalse([r for r in self._runs(self._text("sandbox-static.Dockerfile"))
+                          if "python" in r])
+        dynamic = self._text("sandbox-dynamic.Dockerfile")
+        self.assertEqual(sum("apt-get update" in r for r in self._runs(dynamic)), 1)
+        self.assertIn("npm cache clean --force", dynamic)
+
+    def test_the_build_checks_the_base_versions_it_was_pinned_with(self):
+        args = dyn.build_args()
+        expected = {"DEBIAN_VERSION": ("Dockerfile", "/etc/debian_version"),
+                    "UBUNTU_VERSION": ("sandbox-dynamic.Dockerfile", "/etc/os-release"),
+                    "ALPINE_VERSION": ("sandbox-static.Dockerfile", "/etc/alpine-release")}
+        for arg, (name, source) in expected.items():
+            self.assertRegex(args[arg], r"^\d+\.\d+(\.\d+)?$", arg)
+            text = self._text(name)
+            self.assertTrue([r for r in self._runs(text) if source in r and f"${{{arg}}}" in r],
+                            f"{name} does not check {arg} against {source}")
+        self.assertTrue(_pins.ANALYSIS_GOLANG_IMAGE.startswith(
+            f"golang:{_pins.ANALYSIS_GOLANG_VERSION}-"))
+        self.assertTrue(_pins.ANALYSIS_DEBIAN_VERSION.startswith(
+            _pins.ANALYSIS_DEBIAN_IMAGE.split(":")[1].split("@")[0] + "."))
+
+    def test_the_images_are_built_without_a_go_module_export(self):
+        calls = []
+
+        def fake(argv, what, timeout=0):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as d, \
+                patch.object(dyn, "fetch_rel38", return_value=Path(d)), \
+                patch.object(dyn, "_docker", side_effect=fake), redirect_stdout(io.StringIO()):
+            dyn._build_images("agent-guard-dynamic-analysis:x",
+                              {"dynamic-analysis": "a:x", "static-analysis": "b:x"})
+        self.assertEqual(len(calls), 3)
+        for argv in calls:
+            self.assertNotIn("--target", argv)
+            self.assertNotIn("-o", argv)
+            self.assertIn(f"imagefiles={dyn.IMAGE_DIR}", argv)
+            self.assertFalse([a for a in argv if "gomod" in a], argv)
+
     def test_tag_changes_with_any_build_file(self):
         with tempfile.TemporaryDirectory() as d:
             copy = Path(d) / "dynamic_image"

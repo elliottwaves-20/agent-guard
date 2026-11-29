@@ -149,19 +149,36 @@ DYNAMIC_GVISOR_VERSION = "20261116.0"  # release-20261116.0, published 2026-11-1
 ANALYSIS_SOURCE_REPO = "ossf/package-analysis"
 ANALYSIS_SOURCE_COMMIT = "98cd1130815a3b5fb1cac44661ef93fa16da6962"
 ANALYSIS_SOURCE_ZIP_SHA256 = "de2090213b240268367f30372fc5fdf9e6c3089c3b5d4a970d4bc466d2aca3b5"
-# Base images by digest. Debian 13 carries podman 5.4.2, netavark 1.14.0 and
-# crun 1.21 from trixie/main. Go 1.27.4 (2026-11-10, security fixes) builds
-# analyze/worker and the static analysis and replaces Ubuntu's Go 1.22 inside
-# the dynamic sandbox. buildpack-deps 24.04 and Alpine 3.24 are the bases of the
-# two inner sandboxes (rel-38 uses the same lines).
+# Base images by digest, each with the release it carries; the build stops
+# unless the image is that release (/etc/debian_version, /etc/os-release,
+# /etc/alpine-release, `node --version`), and check_image_pins.py compares
+# these versions with the newest ones. Debian 13 carries podman 5.4.2, netavark
+# 1.14.0 and crun 1.21 from trixie/main. Go 1.27.4 (2026-11-10, security fixes)
+# builds analyze/worker and the static analysis. buildpack-deps 24.04 and
+# Alpine 3.24 are the bases of the two inner sandboxes (rel-38 uses the same
+# lines).
+ANALYSIS_DEBIAN_VERSION = "13.8"
 ANALYSIS_DEBIAN_IMAGE = ("debian:13@sha256:"
                          "3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2")
+ANALYSIS_GOLANG_VERSION = "1.27.4"
 ANALYSIS_GOLANG_IMAGE = ("golang:1.27.4-trixie@sha256:"
                          "430985542100b871e108ccc00e8dcc5eef08ca14ee5825e98ebf563d8ffec4ee")
+ANALYSIS_UBUNTU_VERSION = "24.04.5"
 ANALYSIS_BUILDPACK_DEPS_IMAGE = ("buildpack-deps:24.04@sha256:"
                                  "924bf5a2e44d8ad64669df739cc3a7d331dfb0a5b41815f0ca71a4819a503e8a")
+ANALYSIS_ALPINE_VERSION = "3.24.4"
 ANALYSIS_ALPINE_IMAGE = ("alpine:3.24@sha256:"
                          "f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf")
+# Node.js inside the dynamic sandbox, copied from the official image instead of
+# nodesource's APT repository (whose key would be trusted for every repository).
+# bookworm (glibc 2.36), never alpine (musl) or trixie (glibc 2.41): the
+# binary has to run on Ubuntu 24.04 (glibc 2.39). 24.22.3 is a security release
+# (2026-11-10, nodejs.org/dist/index.json); this digest was pushed 2026-11-24,
+# younger than 7 days, taken because 24.22.2 has known vulnerabilities (node
+# binary from 2026-11-11 inside).
+ANALYSIS_NODE_VERSION = "24.22.3"
+ANALYSIS_NODE_IMAGE = ("node:24.22.3-bookworm-slim@sha256:"
+                       "873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530")
 # gVisor's APT signing key, byte-identical with https://gvisor.dev/archive.key
 # (scripts/dynamic_image/gvisor.key; checked 2026-11-28).
 ANALYSIS_GVISOR_KEY_SHA256 = "757d2ebdf00cdc5661f88443e2bea848d3e2ded0780cbcd2d811be05e0c1d5dd"

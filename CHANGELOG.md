@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- Dynamic analysis image (#30, in progress): built locally from the pinned
+  package-analysis rel-38 source on Debian 13 (podman 5.4.2, netavark, crun).
+  The Go modules are checked in (`scripts/dynamic_image/go.mod`, `go.sum`) and
+  built with `-mod=readonly`. The dynamic sandbox keeps only what the npm and
+  PyPI analysis needs: no PHP, Ruby, bun, Go, PowerShell or kubectl, and no APT
+  repository with an unchecked key. Node.js comes from the digest-pinned
+  official image (bookworm, glibc). npm runs install scripts only in the final
+  sandbox image, never while it is built. Every build stops unless the base
+  images carry the Debian, Ubuntu, Alpine and Node.js releases named in the
+  pins. Sizes: analysis image 740 MB, dynamic sandbox 3.19 GB, static sandbox
+  284 MB (before: 944 MB, 4.63 GB, 381 MB).
+
 ## 0.6.2 - 2026-11-28
 
 ### Security

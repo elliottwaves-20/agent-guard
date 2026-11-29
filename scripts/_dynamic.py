@@ -292,9 +292,14 @@ def build_args() -> dict:
     """The ARG values of the build files in IMAGE_DIR, all from _pins."""
     return {
         "DEBIAN_IMAGE": _pins.ANALYSIS_DEBIAN_IMAGE,
+        "DEBIAN_VERSION": _pins.ANALYSIS_DEBIAN_VERSION,
         "GOLANG_IMAGE": _pins.ANALYSIS_GOLANG_IMAGE,
         "BUILDPACK_DEPS_IMAGE": _pins.ANALYSIS_BUILDPACK_DEPS_IMAGE,
+        "UBUNTU_VERSION": _pins.ANALYSIS_UBUNTU_VERSION,
         "ALPINE_IMAGE": _pins.ANALYSIS_ALPINE_IMAGE,
+        "ALPINE_VERSION": _pins.ANALYSIS_ALPINE_VERSION,
+        "NODE_IMAGE": _pins.ANALYSIS_NODE_IMAGE,
+        "NODE_VERSION": _pins.ANALYSIS_NODE_VERSION,
         "GVISOR_VERSION": _pins.DYNAMIC_GVISOR_VERSION,
         "GVISOR_KEY_SHA256": _pins.ANALYSIS_GVISOR_KEY_SHA256,
         "AWSCLI_VERSION": _pins.ANALYSIS_AWSCLI_VERSION,
@@ -333,9 +338,10 @@ def analysis_image(image_dir: Path | None = None) -> str:
     for path in sorted(p for p in root.rglob("*") if p.is_file()):
         h.update(path.relative_to(root).as_posix().encode("utf-8") + b"\0")
         h.update(hashlib.sha256(path.read_bytes()).digest())
-    pins = dict(build_args(), SOURCE_REPO=_pins.ANALYSIS_SOURCE_REPO,
-                SOURCE_COMMIT=_pins.ANALYSIS_SOURCE_COMMIT,
-                SOURCE_ZIP_SHA256=_pins.ANALYSIS_SOURCE_ZIP_SHA256)
+    # Every ANALYSIS_* pin, also those no build file reads, so no new pin can
+    # be left out of the tag.
+    pins = dict(build_args(), **{n: getattr(_pins, n) for n in vars(_pins)
+                                 if n.startswith("ANALYSIS_")})
     h.update(json.dumps(pins, sort_keys=True).encode("utf-8"))
     return f"{DOCKER_IMAGE}:{h.hexdigest()[:12]}"
 
@@ -374,18 +380,13 @@ def _build_images(tag: str, inner: dict):
     print("  building the dynamic analysis images from package-analysis "
           f"{_pins.ANALYSIS_SOURCE_COMMIT[:12]} (one-time, several minutes)...")
     with tempfile.TemporaryDirectory(prefix="agent-guard-dynamic-build-") as d:
-        (Path(d) / "src").mkdir()
-        src = fetch_rel38(Path(d) / "src")
-        gomod = Path(d) / "gomod"
+        src = fetch_rel38(Path(d))
         steps = [
             ("dynamic sandbox image", ["-f", str(IMAGE_DIR / "sandbox-dynamic.Dockerfile"), *files,
                                        "-t", inner["dynamic-analysis"],
                                        str(src / "sandboxes" / "dynamicanalysis")]),
-            ("go.mod export", ["-f", str(IMAGE_DIR / "Dockerfile"), *files, "--target", "gomod",
-                               "-o", f"type=local,dest={gomod}", str(src)]),
             ("analysis image", ["-f", str(IMAGE_DIR / "Dockerfile"), *files, "-t", tag, str(src)]),
-            ("static sandbox image", ["-f", str(IMAGE_DIR / "sandbox-static.Dockerfile"),
-                                      "--build-context", f"gomod={gomod}",
+            ("static sandbox image", ["-f", str(IMAGE_DIR / "sandbox-static.Dockerfile"), *files,
                                       "-t", inner["static-analysis"], str(src)]),
         ]
         for what, step in steps:
