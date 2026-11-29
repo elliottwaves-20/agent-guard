@@ -206,6 +206,35 @@ class AnalysisImageBuildTests(unittest.TestCase):
         self.assertEqual(dyn.build_analysis_image(), self.tag)
         self.assertEqual(json.loads(path.read_text(encoding="utf-8")), real)
 
+    def test_a_new_load_removes_older_images_and_state(self):
+        # Leftovers of an older version: Docker tags under our names, an extra
+        # image in the volume and an old state file (all made from a small image).
+        small = "agent-guard-sandbox/static-analysis:" + self.tag.rsplit(":", 1)[1]
+        old_tags = ["agent-guard-dynamic-analysis:000000000000",
+                    "agent-guard-sandbox/static-analysis:000000000000"]
+        for old in old_tags:
+            subprocess.run(["docker", "tag", small, old], check=True, timeout=60)
+        extra = dyn._load_inner(old_tags[1], self.tag)
+        path = dyn.state_path(self.tag)
+        real = json.loads(path.read_text(encoding="utf-8"))
+        old_state = path.with_name("000000000000.json")
+        old_state.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+        path.unlink()
+
+        self.assertEqual(dyn.build_analysis_image(), self.tag)
+
+        docker = subprocess.run(["docker", "images", "--format", "{{.Repository}}:{{.Tag}}"],
+                                capture_output=True, text=True, check=True, timeout=60).stdout.split()
+        for old in old_tags:
+            self.assertNotIn(old, docker)
+        for ref in (self.tag, *dyn._inner_refs(self.tag).values()):
+            self.assertIn(ref, docker)
+        listed = set(self._outer("podman", "images", "-q", "--no-trunc", volume=True).split())
+        self.assertEqual(listed, {f"sha256:{i}" for i in real.values()})
+        self.assertNotEqual(extra, "")
+        self.assertFalse(old_state.exists())
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), real)
+
 
 @unittest.skipUnless(os.environ.get("AGENT_GUARD_INTEGRATION") == "1",
                      "set AGENT_GUARD_INTEGRATION=1 to download the package-analysis source")
