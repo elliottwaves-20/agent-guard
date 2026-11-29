@@ -161,6 +161,53 @@ class DynamicImageTests(unittest.TestCase):
 
 
 @unittest.skipUnless(os.environ.get("AGENT_GUARD_INTEGRATION") == "1",
+                     "set AGENT_GUARD_INTEGRATION=1 to build the Debian 13 analysis image (Docker)")
+class AnalysisImageBuildTests(unittest.TestCase):
+    """build_analysis_image builds the outer and both inner images from the
+    pinned sources and loads the inner ones into the cache volume (#30)."""
+
+    @classmethod
+    def setUpClass(cls):
+        if shutil.which("docker") is None:
+            raise AssertionError("AGENT_GUARD_INTEGRATION=1 needs Docker on PATH")
+        cls.tag = dyn.build_analysis_image()
+
+    def _outer(self, *cmd, volume=False):
+        argv = ["docker", "run", "--rm", "--privileged"]
+        if volume:
+            argv += ["-v", f"{dyn.CACHE_VOLUME}:/var/lib/containers"]
+        proc = subprocess.run(argv + [self.tag, *cmd], capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=300)
+        self.assertEqual(proc.returncode, 0, proc.stderr[-1500:])
+        return proc.stdout
+
+    def test_outer_image_has_the_debian_13_podman_stack(self):
+        self.assertIn("podman version 5.4.2", self._outer("podman", "--version"))
+        self.assertIn(f"runsc version release-{_pins.DYNAMIC_GVISOR_VERSION}",
+                      self._outer("runsc", "--version"))
+        info = self._outer("podman", "info", "--format",
+                           "{{.Host.NetworkBackend}} {{.Host.OCIRuntime.Name}}")
+        self.assertEqual(info.split(), ["netavark", "crun"])
+
+    def test_inner_images_are_in_the_volume_with_the_recorded_ids(self):
+        self.assertEqual(dyn.CACHE_VOLUME, "agent-guard-analysis-cache")
+        state = json.loads(dyn.state_path(self.tag).read_text(encoding="utf-8"))
+        self.assertEqual(sorted(state), sorted(dyn.SANDBOX_BUILDS))
+        listed = set(self._outer("podman", "images", "--no-trunc", "--format", "{{.ID}}",
+                                 volume=True).split())
+        for name, image_id in state.items():
+            self.assertIn(f"sha256:{image_id}", listed, name)
+
+    def test_a_recorded_id_missing_from_the_volume_is_loaded_again(self):
+        path = dyn.state_path(self.tag)
+        real = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text(json.dumps(dict(real, **{"static-analysis": "0" * 64})),
+                        encoding="utf-8")
+        self.assertEqual(dyn.build_analysis_image(), self.tag)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), real)
+
+
+@unittest.skipUnless(os.environ.get("AGENT_GUARD_INTEGRATION") == "1",
                      "set AGENT_GUARD_INTEGRATION=1 to download the package-analysis source")
 class SourceArchiveContractTests(unittest.TestCase):
     """Contract test for the faked download in tests/test_dynamic.py

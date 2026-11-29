@@ -66,9 +66,11 @@ DYNAMIC_DOCKERFILE = (
     f' && runsc --version | grep -Fq "release-{GVISOR_VERSION}" \\\n'
     f" && rm -rf /var/lib/apt/lists/*\n"
 )
-# The analysis image pulls its per-ecosystem sandbox images into this volume;
-# keeping it makes every run after the first take seconds instead of minutes.
-CACHE_VOLUME = "agent-guard-dynamic-cache"
+# podman storage of the analysis image: build_analysis_image loads the inner
+# sandbox images (SANDBOX_BUILDS) into it once. A new name since podman 5 must
+# not open the podman 3.4 storage of the old agent-guard-dynamic-cache (#30).
+CACHE_VOLUME = "agent-guard-analysis-cache"
+SANDBOX_BUILDS = ("dynamic-analysis", "static-analysis")
 # The image starts its sandbox with --dns=8.8.8.8 --dns=8.8.4.4 (hard-coded in
 # /usr/local/bin/analyze), so every lookup goes there. Re-check on an image bump.
 SANDBOX_RESOLVERS = frozenset({"8.8.8.8", "8.8.4.4"})
@@ -338,28 +340,158 @@ def analysis_image(image_dir: Path | None = None) -> str:
     return f"{DOCKER_IMAGE}:{h.hexdigest()[:12]}"
 
 
-def build_analysis_image() -> str:
-    tag = analysis_image()
+def state_path(tag: str) -> Path:
+    """Where the podman IDs of the inner images loaded for `tag` are recorded."""
+    base = Path(os.environ.get("LOCALAPPDATA", Path.home() / ".local" / "state"))
+    return base / "agent-guard" / "dynamic" / f"{tag.rsplit(':', 1)[1]}.json"
+
+
+def _inner_refs(tag: str) -> dict:
+    """Docker names of the inner images built together with `tag`."""
+    h = tag.rsplit(":", 1)[1]
+    return {name: f"agent-guard-sandbox/{name}:{h}" for name in SANDBOX_BUILDS}
+
+
+def _docker(argv: list, what: str, timeout: int = TIMEOUT) -> subprocess.CompletedProcess:
     try:
-        have = subprocess.run(["docker", "image", "inspect", tag],
-                              capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", timeout=60)
+        return subprocess.run(argv, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"docker image inspect timed out after {exc.timeout}s") from exc
-    if have.returncode == 0:
-        return tag
-    print(f"  building dynamic analysis image with gVisor runsc {GVISOR_VERSION} (one-time)...")
+        raise RuntimeError(f"{what} timed out after {exc.timeout}s") from exc
+    except OSError as exc:
+        raise RuntimeError(f"{what} failed ({exc})") from exc
+
+
+def _tail(proc) -> str:
+    return ((proc.stderr or "") + (proc.stdout or "")).strip()[-1000:]
+
+
+def _build_images(tag: str, inner: dict):
+    """Build the outer image as `tag` and the inner images as `inner` from the
+    pinned package-analysis source (contexts as in the Task 3 build)."""
+    args = [a for k, v in build_args().items() for a in ("--build-arg", f"{k}={v}")]
+    files = ["--build-context", f"imagefiles={IMAGE_DIR}"]
+    print("  building the dynamic analysis images from package-analysis "
+          f"{_pins.ANALYSIS_SOURCE_COMMIT[:12]} (one-time, several minutes)...")
     with tempfile.TemporaryDirectory(prefix="agent-guard-dynamic-build-") as d:
-        (Path(d) / "Dockerfile").write_text(DYNAMIC_DOCKERFILE, encoding="utf-8")
-        try:
-            proc = subprocess.run(["docker", "build", "-t", tag, d],
-                                  capture_output=True, text=True,
-                                  encoding="utf-8", errors="replace", timeout=TIMEOUT)
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(f"dynamic analysis image build timed out after {exc.timeout}s") from exc
-        if proc.returncode != 0:
-            tail = ((proc.stderr or "") + (proc.stdout or "")).strip()[-1000:]
-            raise RuntimeError(f"dynamic analysis image build failed (exit {proc.returncode}): {tail}")
+        (Path(d) / "src").mkdir()
+        src = fetch_rel38(Path(d) / "src")
+        gomod = Path(d) / "gomod"
+        steps = [
+            ("dynamic sandbox image", ["-f", str(IMAGE_DIR / "sandbox-dynamic.Dockerfile"), *files,
+                                       "-t", inner["dynamic-analysis"],
+                                       str(src / "sandboxes" / "dynamicanalysis")]),
+            ("go.mod export", ["-f", str(IMAGE_DIR / "Dockerfile"), *files, "--target", "gomod",
+                               "-o", f"type=local,dest={gomod}", str(src)]),
+            ("analysis image", ["-f", str(IMAGE_DIR / "Dockerfile"), *files, "-t", tag, str(src)]),
+            ("static sandbox image", ["-f", str(IMAGE_DIR / "sandbox-static.Dockerfile"),
+                                      "--build-context", f"gomod={gomod}",
+                                      "-t", inner["static-analysis"], str(src)]),
+        ]
+        for what, step in steps:
+            proc = _docker(["docker", "build", *args, *step], f"{what} build")
+            if proc.returncode != 0:
+                raise RuntimeError(f"{what} build failed (exit {proc.returncode}): {_tail(proc)}")
+
+
+# Runs inside the outer image: load the `docker save` stream from stdin into
+# the volume, then print the podman ID (config digest) of the loaded image.
+_LOAD_SCRIPT = ('set -eu; podman load -q > /tmp/load.out; cat /tmp/load.out >&2; '
+                'n=$(sed -n "s/^Loaded image: //p" /tmp/load.out); '
+                '[ -n "$n" ] && [ "$(printf "%s\\n" "$n" | wc -l)" -eq 1 ]; '
+                'podman image inspect --format "{{.Id}}" "$n"')
+_PODMAN_ID = re.compile(r"[0-9a-f]{64}")
+
+
+def _load_inner(ref: str, outer: str) -> str:
+    """`docker save ref | podman load` into CACHE_VOLUME; returns podman's ID."""
+    run_argv = ["docker", "run", "-i", "--rm", "--privileged",
+                "-v", f"{CACHE_VOLUME}:/var/lib/containers", outer, "sh", "-c", _LOAD_SCRIPT]
+    try:
+        save = subprocess.Popen(["docker", "save", ref], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE)
+    except OSError as exc:
+        raise RuntimeError(f"docker save {ref} failed ({exc})") from exc
+    try:
+        load = subprocess.Popen(run_argv, stdin=save.stdout, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE)
+    except OSError as exc:
+        save.kill()
+        save.wait()
+        raise RuntimeError(f"loading {ref} into podman failed ({exc})") from exc
+    finally:
+        save.stdout.close()  # only `load` reads the stream; lets save stop if load dies
+    try:
+        out, err = load.communicate(timeout=TIMEOUT)
+        save_err = save.stderr.read()
+        save_rc = save.wait(timeout=60)
+    except subprocess.TimeoutExpired as exc:
+        load.kill()
+        save.kill()
+        load.wait()
+        save.wait()
+        raise RuntimeError(f"loading {ref} into podman timed out after {exc.timeout}s") from exc
+    finally:
+        save.stderr.close()
+    text = lambda b: b.decode("utf-8", errors="replace").strip()[-1000:]
+    if save_rc != 0:
+        raise RuntimeError(f"docker save {ref} failed (exit {save_rc}): {text(save_err)}")
+    lines = text(out).splitlines()
+    if load.returncode != 0 or not lines or not _PODMAN_ID.fullmatch(lines[-1]):
+        raise RuntimeError(f"loading {ref} into podman failed (exit {load.returncode}): "
+                           f"{text(err + out)}")
+    return lines[-1]
+
+
+def _read_state(path: Path):
+    """The recorded podman IDs, or None when the file is missing or malformed."""
+    try:
+        ids = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(ids, dict) or sorted(ids) != sorted(SANDBOX_BUILDS)
+            or not all(isinstance(v, str) and _PODMAN_ID.fullmatch(v) for v in ids.values())):
+        return None
+    return ids
+
+
+def _loaded(outer: str, ids: dict) -> bool:
+    """Whether every recorded ID is in CACHE_VOLUME (`podman image exists`)."""
+    check = " && ".join(f"podman image exists {i}" for i in ids.values())
+    proc = _docker(["docker", "run", "--rm", "--privileged",
+                    "-v", f"{CACHE_VOLUME}:/var/lib/containers", outer, "sh", "-c", check],
+                   "podman image check", timeout=300)
+    if proc.returncode in (0, 1):
+        return proc.returncode == 0
+    raise RuntimeError(f"podman image check failed (exit {proc.returncode}): {_tail(proc)}")
+
+
+def build_analysis_image() -> str:
+    """Build the analysis image and its inner images unless present, load the
+    inner ones into CACHE_VOLUME and record their podman IDs (state_path).
+    Every failure raises RuntimeError, which run() turns into NO VERDICT."""
+    tag = analysis_image()
+    inner = _inner_refs(tag)
+    built = False
+    for ref in (tag, *inner.values()):
+        if _docker(["docker", "image", "inspect", ref], "docker image inspect",
+                   timeout=60).returncode != 0:
+            _build_images(tag, inner)
+            built = True
+            break
+    path = state_path(tag)
+    ids = None if built else _read_state(path)
+    if ids is not None and _loaded(tag, ids):
+        return tag
+    print("  loading the sandbox images into podman (one-time, a few minutes)...")
+    ids = {name: _load_inner(ref, tag) for name, ref in inner.items()}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(ids, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as exc:
+        raise RuntimeError(f"could not write {path} ({exc})") from exc
     return tag
 
 
