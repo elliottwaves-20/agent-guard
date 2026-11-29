@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""Report newer releases of the pinned images (scanners and MCP sandbox).
+"""Report newer releases of the pinned images (scanners, MCP sandbox, analysis).
 
 The images are pinned by digest in _pins.py and never follow a moving tag.
 This check keeps the pins from freezing: it compares the pinned versions of
-GuardDog, malcontent and the sandbox's uv with the projects' GitHub releases,
-and the sandbox's Node.js and Python with the latest patch and end of life of
-their release line (endoflife.date). It says when a newer release may be
-pinned (at least 7 days after publication) and reports [EOL] when a line has
-ended or ends within 90 days. It changes nothing.
+GuardDog, malcontent, the sandbox's uv and gVisor with the projects' GitHub
+releases; Node.js and Python of the MCP sandbox and the Node.js, Debian, Go,
+Ubuntu and Alpine of the dynamic analysis images with the latest patch and end
+of life of their release line (endoflife.date); npm and the AWS CLI of the
+analysis sandboxes with their own release sources. It says when a newer
+release may be pinned (at least 7 days after publication) and reports [EOL]
+when a line has ended or ends within 90 days. It changes nothing.
 
 Usage:
   check_image_pins.py                          report; exit 0 = up to date,
                                                1 = newer release, 2 = check failed
+  check_image_pins.py --actionable             the same, but a release still in
+                                               its waiting time ([WAIT]) gives 0
   check_image_pins.py --malcontent-candidate V print the newest minimal build of
                                                Chainguard's malcontent image that
                                                carries version V and is at least
@@ -50,11 +54,25 @@ SCANNERS = {
     "astral-sh/uv": ("uv (MCP sandbox)", _pins.SANDBOX_UV),
     "google/gvisor": ("gVisor runsc (dynamic analysis)", _pins.DYNAMIC_GVISOR_VERSION),
 }
-# endoflife.date product -> (display name, pinned version) of the MCP sandbox
-# runtimes. Reported: a newer patch of the pinned line, and its end of life.
-RUNTIMES = {
-    "nodejs": ("Node.js (MCP sandbox)", _pins.SANDBOX_NODE),
-    "python": ("Python (MCP sandbox)", _pins.SANDBOX_PYTHON),
+# (endoflife.date product, display name, pinned version) of the runtimes and
+# base images. Reported: a newer patch of the pinned line, and its end of life.
+# A list: Node.js has two lines (MCP sandbox, dynamic analysis sandbox).
+RUNTIMES = [
+    ("nodejs", "Node.js (MCP sandbox)", _pins.SANDBOX_NODE),
+    ("python", "Python (MCP sandbox)", _pins.SANDBOX_PYTHON),
+    ("nodejs", "Node.js (dynamic sandbox)", _pins.ANALYSIS_NODE_VERSION),
+    ("debian", "Debian (analysis image)", _pins.ANALYSIS_DEBIAN_VERSION),
+    ("go", "Go (analysis image build)", _pins.ANALYSIS_GOLANG_VERSION),
+    ("ubuntu", "Ubuntu (dynamic sandbox)", _pins.ANALYSIS_UBUNTU_VERSION),
+    ("alpine-linux", "Alpine (static sandbox)", _pins.ANALYSIS_ALPINE_VERSION),
+]
+# Release line by product: the major version, or major.minor.
+_LINE_PARTS = {"nodejs": 1, "debian": 1, "python": 2, "go": 2, "ubuntu": 2, "alpine-linux": 2}
+# Tools inside the analysis sandboxes released outside GitHub releases:
+# name -> (display name, pinned version); fetch_package_releases knows where.
+PACKAGES = {
+    "npm": ("npm (analysis sandboxes)", _pins.ANALYSIS_NPM_VERSION),
+    "awscli": ("AWS CLI (dynamic sandbox)", _pins.ANALYSIS_AWSCLI_VERSION),
 }
 EOL_WARNING = timedelta(days=90)
 # Packages that only the -dev variant (with a shell) carries.
@@ -110,82 +128,149 @@ def fetch_releases(repo: str) -> list:
 
 
 def runtime_line(product: str, version: str) -> str:
-    """Release line endoflife.date files a version under: Node by major,
-    Python by major.minor."""
-    return ".".join(version.split(".")[:1 if product == "nodejs" else 2])
+    """Release line endoflife.date files a version under: Node.js and Debian
+    by major, Python, Go, Ubuntu and Alpine by major.minor."""
+    if product not in _LINE_PARTS:
+        raise ValueError(f"no release line rule for {product!r}")
+    return ".".join(version.split(".")[:_LINE_PARTS[product]])
 
 
 def fetch_line(product: str, line: str) -> dict:
     return _get_json(f"https://endoflife.date/api/v1/products/{product}/releases/{line}")["result"]
 
 
+_GITHUB = {"Accept": "application/vnd.github+json"}
+
+
+def fetch_package_releases(name: str) -> list:
+    """Releases of a PACKAGES entry in the shape of GitHub releases (tag_name,
+    published_at), only of the pinned major line and newer.
+
+    npm: the registry's dist-tags `latest` and `next-<pinned major>`, dated by
+    npm/cli's GitHub release of that version. AWS CLI v2 has no GitHub
+    releases: the newest tags of aws/aws-cli, dated by their commit."""
+    major = parse_version(PACKAGES[name][1])[0]
+    if name == "npm":
+        tags = _get_json("https://registry.npmjs.org/-/package/npm/dist-tags")
+        versions = {tags.get("latest"), tags.get(f"next-{major}")} - {None}
+        out = []
+        for v in sorted(versions):
+            if (parse_version(v) or (0,))[0] < major:
+                continue
+            r = _get_json(f"https://api.github.com/repos/npm/cli/releases/tags/v{v}", _GITHUB)
+            out.append({"tag_name": v, "published_at": r.get("published_at"),
+                        "prerelease": bool(r.get("prerelease")), "draft": bool(r.get("draft"))})
+        return out
+    if name == "awscli":
+        tags = _get_json("https://api.github.com/repos/aws/aws-cli/tags?per_page=30", _GITHUB)
+        pinned = parse_version(PACKAGES[name][1])
+        newer = sorted((t for t in tags if (parse_version(t.get("name", "")) or (0,))[0] == major
+                        and parse_version(t["name"]) > pinned),
+                       key=lambda t: parse_version(t["name"]), reverse=True)[:10]
+        out = []
+        for t in newer:
+            c = _get_json(f"https://api.github.com/repos/aws/aws-cli/commits/{t['commit']['sha']}",
+                          _GITHUB)
+            out.append({"tag_name": t["name"], "published_at": c["commit"]["committer"]["date"],
+                        "prerelease": False, "draft": False})
+        return out or [{"tag_name": PACKAGES[name][1], "published_at": None,
+                        "prerelease": False, "draft": False}]
+    raise ValueError(f"no release source for {name!r}")
+
+
 def _day(value: str) -> datetime:
     return datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=timezone.utc)
 
 
-def check_runtime(name: str, product: str, pinned: str, info: dict, now: datetime) -> int:
+# Results of one entry: nothing to do, a release still in its waiting time,
+# or something due now (a release past the wait, an end of life).
+OK, WAIT, DUE = "ok", "wait", "due"
+
+
+def check_runtime(name: str, product: str, pinned: str, info: dict, now: datetime) -> str:
     line = runtime_line(product, pinned)
     if info.get("name") != line:
         raise ValueError(f"answer is for line {info.get('name')!r}, not {line!r}")
-    rc = 0
-    eol = _day(info["eolFrom"])
-    if info["isEol"] or eol <= now:
-        print(f"[EOL] {name} line {line} reached end of life on {eol:%Y-%m-%d}: "
-              "move the sandbox to a maintained line (scripts/_pins.py).")
-        rc = 1
-    elif eol - now <= EOL_WARNING:
+    status = OK
+    # Go names no end date until the release after next; isEol still counts.
+    eol = _day(info["eolFrom"]) if info.get("eolFrom") is not None else None
+    if info["isEol"] or (eol is not None and eol <= now):
+        when = f" on {eol:%Y-%m-%d}" if eol else ""
+        print(f"[EOL] {name} line {line} reached end of life{when}: "
+              "move to a maintained line (scripts/_pins.py).")
+        status = DUE
+    elif eol is not None and eol - now <= EOL_WARNING:
         print(f"[EOL] {name} line {line} reaches end of life on {eol:%Y-%m-%d}: "
               "plan the move to a maintained line (scripts/_pins.py).")
-        rc = 1
+        status = DUE
     latest = info["latest"]["name"]
     if parse_version(latest) is None or parse_version(pinned) is None:
         raise ValueError(f"unreadable version: latest {latest!r}, pinned {pinned!r}")
     if parse_version(latest) <= parse_version(pinned):
-        if rc == 0:
+        if status == OK:
             print(f"[OK] {name} {pinned} is up to date.")
-        return rc
+        return status
     published = _day(info["latest"]["date"])
     if published + MIN_AGE <= now:
         print(f"[UPDATE] {name} {latest} can be pinned (released {published:%Y-%m-%d}); "
               f"pinned is {pinned}.")
-    else:
-        print(f"[WAIT] {name} {latest} released {published:%Y-%m-%d}; can be pinned from "
-              f"{published + MIN_AGE:%Y-%m-%d} (a security fix earlier, see scripts/_pins.py).")
-    return 1
+        return DUE
+    print(f"[WAIT] {name} {latest} released {published:%Y-%m-%d}; can be pinned from "
+          f"{published + MIN_AGE:%Y-%m-%d} (a security fix earlier, see scripts/_pins.py).")
+    return status if status == DUE else WAIT
 
 
-def check(fetch=fetch_releases, now=None, fetch_line=fetch_line) -> int:
+def _report_releases(name: str, pinned: str, releases: list, now: datetime) -> str:
+    newer = newer_releases(pinned, releases, now)
+    if not newer:
+        print(f"[OK] {name} {pinned} is up to date.")
+        return OK
+    status = WAIT
+    for r in newer:
+        if r["eligible"]:
+            print(f"[UPDATE] {name} {r['version']} can be pinned "
+                  f"(released {r['published']:%Y-%m-%d}); pinned is {pinned}.")
+            status = DUE
+        elif r["eligible_from"]:
+            print(f"[WAIT] {name} {r['version']} released {r['published']:%Y-%m-%d}; "
+                  f"can be pinned from {r['eligible_from']:%Y-%m-%d %H:%M} UTC.")
+        else:
+            print(f"[WAIT] {name} {r['version']} has no readable release date; "
+                  "check it by hand.")
+    return status
+
+
+def check(fetch=fetch_releases, now=None, fetch_line=fetch_line,
+          fetch_package=fetch_package_releases, actionable=False) -> int:
+    """0 = up to date, 1 = newer release or end of life, 2 = a check failed.
+    With `actionable`, a release still in its waiting time is reported but
+    does not give exit 1; only what is due now does."""
     now = now or datetime.now(timezone.utc)
-    rc = 0
-    for product, (name, pinned) in RUNTIMES.items():
+    statuses, failed = [], False
+    for product, name, pinned in RUNTIMES:
         try:
-            rc = max(rc, check_runtime(name, product, pinned,
-                                       fetch_line(product, runtime_line(product, pinned)), now))
+            statuses.append(check_runtime(name, product, pinned,
+                                          fetch_line(product, runtime_line(product, pinned)), now))
         except Exception as e:  # noqa: BLE001 -- any failure is a failed check (exit 2)
             print(f"[ERROR] {name}: could not check the {product} release line: {e!r}")
-            rc = 2
+            failed = True
     for repo, (name, pinned) in SCANNERS.items():
         try:
-            newer = newer_releases(pinned, fetch(repo), now)
+            statuses.append(_report_releases(name, pinned, fetch(repo), now))
         except Exception as e:  # noqa: BLE001 -- any failure is a failed check (exit 2)
             print(f"[ERROR] {name}: could not check releases of {repo}: {e!r}")
-            rc = 2
-            continue
-        if not newer:
-            print(f"[OK] {name} {pinned} is up to date.")
-            continue
-        rc = max(rc, 1)
-        for r in newer:
-            if r["eligible"]:
-                print(f"[UPDATE] {name} {r['version']} can be pinned "
-                      f"(released {r['published']:%Y-%m-%d}); pinned is {pinned}.")
-            elif r["eligible_from"]:
-                print(f"[WAIT] {name} {r['version']} released {r['published']:%Y-%m-%d}; "
-                      f"can be pinned from {r['eligible_from']:%Y-%m-%d %H:%M} UTC.")
-            else:
-                print(f"[WAIT] {name} {r['version']} has no readable release date; "
-                      "check it by hand.")
-    return rc
+            failed = True
+    for package, (name, pinned) in PACKAGES.items():
+        try:
+            statuses.append(_report_releases(name, pinned, fetch_package(package), now))
+        except Exception as e:  # noqa: BLE001 -- any failure is a failed check (exit 2)
+            print(f"[ERROR] {name}: could not check releases of {package}: {e!r}")
+            failed = True
+    if failed:
+        return 2
+    if DUE in statuses or (WAIT in statuses and not actionable):
+        return 1
+    return 0
 
 
 def pick_malcontent_candidate(builds, version: str, now: datetime):
@@ -320,9 +405,12 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--malcontent-candidate", metavar="VERSION",
                     help="find the malcontent build to pin for VERSION")
+    ap.add_argument("--actionable", action="store_true",
+                    help="exit 1 only for what is due now ([UPDATE], [EOL]); "
+                         "releases still in their waiting time ([WAIT]) give exit 0")
     args = ap.parse_args(argv)
     if not args.malcontent_candidate:
-        return check()
+        return check(actionable=args.actionable)
     now = datetime.now(timezone.utc)
     try:
         build = pick_malcontent_candidate(malcontent_builds(_Registry()),

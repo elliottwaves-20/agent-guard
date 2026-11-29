@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sys
 import unittest
+import unittest.mock
 from contextlib import redirect_stdout
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -65,16 +66,28 @@ def line(name, latest, latest_days_ago, eol="2030-10-31", is_eol=False):
             "latest": {"name": latest, "date": date}}
 
 
+def pinned_in_line(product, name):
+    found = [p for prod, _n, p in cip.RUNTIMES
+             if prod == product and cip.runtime_line(prod, p) == name]
+    assert len(found) == 1, (product, name, found)
+    return found[0]
+
+
 def current_line(product, name):
-    pinned = cip.RUNTIMES[product][1]
-    return line(name, pinned, 30)
+    return line(name, pinned_in_line(product, name), 30)
+
+
+def current_package(name):
+    return [rel(cip.PACKAGES[name][1], 30)]
 
 
 class CheckTests(unittest.TestCase):
-    def run_check(self, fetch, fetch_line=current_line):
+    def run_check(self, fetch, fetch_line=current_line, fetch_package=current_package,
+                  actionable=False):
         out = io.StringIO()
         with redirect_stdout(out):
-            rc = cip.check(fetch=fetch, fetch_line=fetch_line, now=NOW)
+            rc = cip.check(fetch=fetch, fetch_line=fetch_line, now=NOW,
+                           fetch_package=fetch_package, actionable=actionable)
         return rc, out.getvalue()
 
     def test_runtime_line_extracts_node_major_and_python_major_minor(self):
@@ -82,6 +95,110 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(cip.runtime_line("nodejs", "22.0.0"), "22")
         self.assertEqual(cip.runtime_line("python", "3.14.10"), "3.14")
         self.assertEqual(cip.runtime_line("python", "3.9.18"), "3.9")
+
+    def test_runtime_line_of_the_analysis_image_bases(self):
+        self.assertEqual(cip.runtime_line("debian", "13.8"), "13")
+        self.assertEqual(cip.runtime_line("go", "1.27.4"), "1.27")
+        self.assertEqual(cip.runtime_line("ubuntu", "24.04.5"), "24.04")
+        self.assertEqual(cip.runtime_line("alpine-linux", "3.24.4"), "3.24")
+        with self.assertRaises(ValueError):
+            cip.runtime_line("fedora", "43")
+
+    def test_every_analysis_pin_with_a_release_line_is_covered(self):
+        p = cip._pins
+        covered = {(prod, pinned) for prod, _n, pinned in cip.RUNTIMES}
+        for entry in (("nodejs", p.SANDBOX_NODE), ("python", p.SANDBOX_PYTHON),
+                      ("nodejs", p.ANALYSIS_NODE_VERSION), ("debian", p.ANALYSIS_DEBIAN_VERSION),
+                      ("go", p.ANALYSIS_GOLANG_VERSION), ("ubuntu", p.ANALYSIS_UBUNTU_VERSION),
+                      ("alpine-linux", p.ANALYSIS_ALPINE_VERSION)):
+            self.assertIn(entry, covered)
+        self.assertEqual({k: v[1] for k, v in cip.PACKAGES.items()},
+                         {"npm": p.ANALYSIS_NPM_VERSION, "awscli": p.ANALYSIS_AWSCLI_VERSION})
+        names = [n for _p, n, _v in cip.RUNTIMES] + [v[0] for v in cip.PACKAGES.values()]
+        self.assertEqual(len(names), len(set(names)), names)
+
+    def test_two_node_lines_are_checked_each_against_its_own_line(self):
+        asked = []
+
+        def fetch_line(product, name):
+            asked.append((product, name))
+            return current_line(product, name)
+        rc, out = self.run_check(lambda repo: [rel(cip.SCANNERS[repo][1], 30)], fetch_line)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(("nodejs", "26"), asked)
+        self.assertIn(("nodejs", "24"), asked)
+        self.assertIn(f"Node.js (dynamic sandbox) {cip._pins.ANALYSIS_NODE_VERSION} is up to date",
+                      out)
+
+    def test_a_line_without_an_end_date_is_no_end_of_life(self):
+        def fetch_line(product, name):
+            info = current_line(product, name)
+            if product == "go":
+                info["eolFrom"] = None
+            return info
+        rc, out = self.run_check(lambda repo: [rel(cip.SCANNERS[repo][1], 30)], fetch_line)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"Go (analysis image build) {cip._pins.ANALYSIS_GOLANG_VERSION} is up to date",
+                      out)
+
+    def test_packages_report_update_and_wait(self):
+        def fetch_package(name):
+            if name == "npm":
+                return [rel("12.9.0", 10)]
+            if name == "awscli":
+                return [rel("2.99.0", 1)]
+        rc, out = self.run_check(lambda repo: [rel(cip.SCANNERS[repo][1], 30)],
+                                 fetch_package=fetch_package)
+        self.assertEqual(rc, 1)
+        self.assertIn("[UPDATE] npm (analysis sandboxes) 12.9.0 can be pinned", out)
+        self.assertIn("[WAIT] AWS CLI (dynamic sandbox) 2.99.0 released", out)
+
+    def test_a_package_check_that_fails_exits_two(self):
+        def fetch_package(name):
+            raise OSError("offline")
+        rc, out = self.run_check(lambda repo: [rel(cip.SCANNERS[repo][1], 30)],
+                                 fetch_package=fetch_package)
+        self.assertEqual(rc, 2)
+        self.assertIn("[ERROR] npm (analysis sandboxes)", out)
+
+    def test_actionable_ignores_waiting_releases_only(self):
+        def fetch_wait(repo):
+            if repo == "astral-sh/uv":
+                return [rel("99.0.1", 1)]
+            return [rel(cip.SCANNERS[repo][1], 30)]
+        rc, out = self.run_check(fetch_wait, actionable=True)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("[WAIT] uv (MCP sandbox) 99.0.1", out)
+
+        def fetch_update(repo):
+            if repo == "astral-sh/uv":
+                return [rel("99.0.0", 10)]
+            return [rel(cip.SCANNERS[repo][1], 30)]
+        rc, _ = self.run_check(fetch_update, actionable=True)
+        self.assertEqual(rc, 1)
+
+        def fetch_eol(product, name):
+            if product == "debian":
+                return line(name, cip._pins.ANALYSIS_DEBIAN_VERSION, 30, eol="2026-01-01",
+                            is_eol=True)
+            return current_line(product, name)
+        rc, out = self.run_check(lambda repo: [rel(cip.SCANNERS[repo][1], 30)], fetch_eol,
+                                 actionable=True)
+        self.assertEqual(rc, 1)
+        self.assertIn("[EOL] Debian (analysis image) line 13", out)
+
+        rc, _ = self.run_check(lambda repo: {"message": "rate limit"}, actionable=True)
+        self.assertEqual(rc, 2)
+
+    def test_actionable_is_a_command_line_option(self):
+        seen = {}
+
+        def fake(**kw):
+            seen.update(kw)
+            return 0
+        with unittest.mock.patch.object(cip, "check", side_effect=fake):
+            self.assertEqual(cip.main(["--actionable"]), 0)
+        self.assertTrue(seen.get("actionable"))
 
     def test_sandbox_uv_reports_unprefixed_update_and_wait(self):
         def fetch_update(repo):
@@ -161,7 +278,8 @@ class RuntimeCheckTests(unittest.TestCase):
             return [rel(cip.SCANNERS[repo][1], 30)]
         out = io.StringIO()
         with redirect_stdout(out):
-            rc = cip.check(fetch=fetch, fetch_line=fetch_line, now=NOW)
+            rc = cip.check(fetch=fetch, fetch_line=fetch_line, now=NOW,
+                           fetch_package=current_package)
         return rc, out.getvalue()
 
     def test_current_patch_is_up_to_date(self):
@@ -216,13 +334,27 @@ class RuntimeCheckTests(unittest.TestCase):
                      "set AGENT_GUARD_INTEGRATION=1 to check live API contracts")
 class LivePinContractTests(unittest.TestCase):
     def test_endoflife_answer_has_the_fields_the_check_reads(self):
-        for product, (_name, pinned) in cip.RUNTIMES.items():
-            info = cip.fetch_line(product, cip.runtime_line(product, pinned))
-            self.assertEqual(info["name"], cip.runtime_line(product, pinned))
-            self.assertIn("isEol", info)
-            self.assertRegex(info["eolFrom"], r"^\d{4}-\d{2}-\d{2}$")
-            self.assertIsNotNone(cip.parse_version(info["latest"]["name"]))
-            self.assertRegex(info["latest"]["date"], r"^\d{4}-\d{2}-\d{2}$")
+        for product, _name, pinned in cip.RUNTIMES:
+            with self.subTest(product=product, pinned=pinned):
+                info = cip.fetch_line(product, cip.runtime_line(product, pinned))
+                self.assertEqual(info["name"], cip.runtime_line(product, pinned))
+                self.assertIn("isEol", info)
+                # Go announces no end date before the next-but-one release.
+                if info["eolFrom"] is not None or product != "go":
+                    self.assertRegex(info["eolFrom"], r"^\d{4}-\d{2}-\d{2}$")
+                self.assertIsNotNone(cip.parse_version(info["latest"]["name"]))
+                self.assertRegex(info["latest"]["date"], r"^\d{4}-\d{2}-\d{2}$")
+
+    def test_package_sources_give_dated_releases_of_the_pinned_line(self):
+        for name, (_display, pinned) in cip.PACKAGES.items():
+            with self.subTest(package=name):
+                releases = cip.fetch_package_releases(name)
+                self.assertGreater(len(releases), 0)
+                for r in releases:
+                    version = cip.parse_version(r["tag_name"])
+                    self.assertIsNotNone(version, r)
+                    self.assertGreaterEqual(version, cip.parse_version(pinned), r)
+                    self.assertIsNotNone(cip._parse_time(r["published_at"]), r)
 
     def test_github_releases_match_contract_including_uv(self):
         now = datetime.now(timezone.utc)
@@ -246,7 +378,10 @@ class LivePinContractTests(unittest.TestCase):
         self.assertIn(rc, (0, 1), text)
         expected = ("Node.js (MCP sandbox)", "Python (MCP sandbox)",
                     "GuardDog", "malcontent", "uv (MCP sandbox)",
-                    "gVisor runsc (dynamic analysis)")
+                    "gVisor runsc (dynamic analysis)", "Node.js (dynamic sandbox)",
+                    "Debian (analysis image)", "Go (analysis image build)",
+                    "Ubuntu (dynamic sandbox)", "Alpine (static sandbox)",
+                    "npm (analysis sandboxes)", "AWS CLI (dynamic sandbox)")
         lines = [line for line in text.splitlines() if line.strip()]
         self.assertGreaterEqual(len(lines), len(expected))
         for entry in lines:
