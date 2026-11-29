@@ -1,9 +1,10 @@
-"""The dynamic analysis image really upgrades gVisor runsc and parses real strace.
+"""The dynamic analysis image, its sandbox network and real analyses.
 
-Builds the real local overlay image on top of the digest-pinned OpenSSF analysis
-image, checks `runsc --version`, and runs real npm and PyPI packages through
-Docker without any mocks or fakes. Gated by AGENT_GUARD_INTEGRATION=1
-(scripts/run_all_tests.py opens the gate).
+Builds the real Debian 13 analysis image and its inner sandbox images from the
+pinned package-analysis source, checks runsc, the prep script and the network
+blocks, and runs real npm and PyPI packages through Docker without any mocks
+or fakes. Gated by AGENT_GUARD_INTEGRATION=1 (scripts/run_all_tests.py opens
+the gate).
 """
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -38,6 +39,7 @@ class DynamicImageTests(unittest.TestCase):
         if shutil.which("docker") is None:
             raise AssertionError("AGENT_GUARD_INTEGRATION=1 needs Docker on PATH")
         cls.tag = dyn.build_analysis_image()
+        cls.ids = json.loads(dyn.state_path(cls.tag).read_text(encoding="utf-8"))
 
     def _run_real_package(self, ecosystem: str, name: str, version: str):
         container = "agent-guard-dynamic-test-" + uuid.uuid4().hex
@@ -45,10 +47,11 @@ class DynamicImageTests(unittest.TestCase):
             out = Path(tmp)
             for sub in ("results", "static", "writes", "analyzed", "strace"):
                 (out / sub).mkdir()
-            argv = dyn.docker_argv(ecosystem, name, version, out, container, image=self.tag)
+            argv = dyn.docker_argv(ecosystem, name, version, out, container, image=self.tag,
+                                   ids=self.ids)
             try:
                 proc = subprocess.run(argv, capture_output=True, text=True,
-                                      encoding="utf-8", errors="replace", timeout=600)
+                                      encoding="utf-8", errors="replace", timeout=900)
             except subprocess.TimeoutExpired:
                 dyn._remove(container)
                 raise
@@ -60,6 +63,14 @@ class DynamicImageTests(unittest.TestCase):
             self.assertTrue(files, "dynamic analysis wrote no result JSON")
             result = json.loads(files[0].read_text(encoding="utf-8"))
         return result
+
+    def _outer(self, script, *args, timeout=600):
+        """`script` in the outer image as run() starts it (privileged, volume)."""
+        return subprocess.run(
+            ["docker", "run", "--cgroupns=host", "--privileged", "--rm",
+             "-v", f"{dyn.CACHE_VOLUME}:/var/lib/containers", self.tag, "sh", "-c", script,
+             "sh", *args],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
 
     def test_runsc_is_the_pinned_release(self):
         proc = subprocess.run(["docker", "run", "--rm", self.tag, "runsc", "--version"],
@@ -107,41 +118,118 @@ class DynamicImageTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             self.assertEqual(dyn.verdict(report), 0)
 
-    def test_prep_script_stops_when_runsc_is_below_the_floor(self):
+    def _run(self, ecosystem, spec):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = dyn.run(ecosystem, spec)
+        return code, out.getvalue()
+
+    def test_run_judges_clean_packages_safe(self):
+        for ecosystem, spec in (("npm", "is-number@7.0.0"), ("pypi", "six==1.17.0")):
+            with self.subTest(spec=spec):
+                code, out = self._run(ecosystem, spec)
+                self.assertEqual(code, 0, out[-3000:])
+                self.assertIn("[OK] dynamic analysis", out)
+
+    def test_run_blocks_a_package_that_downloads_from_github_while_installing(self):
+        # sharp 0.32.6 fetches libvips from GitHub in its install script. A
+        # GitHub timeout there can end the install phase early: no verdict
+        # (exit 2), and only that is tried once more. SAFE is never retried.
+        code, out = self._run("npm", "sharp@0.32.6")
+        if code == 2:
+            print(f"\nsharp: first run gave no verdict, one more run:\n{out[-1500:]}")
+            code, out = self._run("npm", "sharp@0.32.6")
+        self.assertEqual(code, 1, out[-3000:])
+        self.assertIn("github.com", out)
+
+    def test_runsc_floor_stops_before_the_command(self):
         def prep(floor):
             return subprocess.run(
                 ["docker", "run", "--rm", self.tag, "sh", "-c",
-                 dyn.sandbox_prep_script({}, runsc_floor=floor), "sh", "echo", "reached"],
+                 "set -eu\n" + dyn.runsc_check(floor) + 'exec "$@"\n', "sh", "echo", "reached"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
         ok = prep(_pins.VERSION_FLOORS["gvisor-runsc"][0])
         self.assertEqual(ok.returncode, 0, ok.stderr)
         self.assertEqual(ok.stdout.strip(), "reached")
         low = prep("20991231.0")
-        self.assertNotEqual(low.returncode, 0)
+        self.assertEqual(low.returncode, 3, low.stderr)
         self.assertNotIn("reached", low.stdout)
-        self.assertIn("runsc", low.stderr)
-        self.assertIn("20261116.0", low.stderr)
+        self.assertIn(_pins.DYNAMIC_GVISOR_VERSION, low.stderr)
 
-    def _prep(self, images):
-        script = dyn.sandbox_prep_script(images)
-        return subprocess.run(
-            ["docker", "run", "--rm", "--privileged", "-v", f"{dyn.CACHE_VOLUME}:/var/lib/containers",
-             self.tag, "sh", "-c", script, "sh", "podman", "images", "--digests",
-             "--format", "{{.Repository}}:{{.Tag}} {{.Digest}}"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900)
-
-    def test_prep_script_tags_inner_images_from_pinned_digests(self):
-        proc = self._prep(_pins.DYNAMIC_SANDBOX_IMAGES)
+    def test_prep_script_tags_the_recorded_ids(self):
+        proc = self._outer(dyn.sandbox_prep_script(self.ids), "podman", "images", "--no-trunc",
+                           "--format", "{{.ID}} {{.Repository}}:{{.Tag}}")
         self.assertEqual(proc.returncode, 0, proc.stderr[-1500:])
         listed = set(proc.stdout.splitlines())
-        for image, digest in _pins.DYNAMIC_SANDBOX_IMAGES.items():
-            self.assertIn(f"{dyn.SANDBOX_REGISTRY}/{image}:{dyn.SANDBOX_TAG} {digest}", listed)
+        for name, image_id in self.ids.items():
+            self.assertIn(f"sha256:{image_id} {dyn.SANDBOX_REGISTRY}/{name}:{dyn.SANDBOX_TAG}",
+                          listed)
 
-    def test_prep_script_fails_on_unknown_digest(self):
-        bogus = dict(_pins.DYNAMIC_SANDBOX_IMAGES, **{"static-analysis": "sha256:" + "0" * 64})
-        proc = self._prep(bogus)
-        self.assertNotEqual(proc.returncode, 0, proc.stdout[-1500:])
-        self.assertNotIn("REPOSITORY", proc.stdout)
+    def test_prep_script_stops_on_an_unknown_id(self):
+        bogus = dict(self.ids, **{"static-analysis": "0" * 64})
+        proc = self._outer(dyn.sandbox_prep_script(bogus), "echo", "reached")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("reached", proc.stdout)
+
+    # (what, address, port, rule whose counter must rise or None, expected rc)
+    # rc 124: dropped (timeout), rc 1: refused, never left the sandbox.
+    PROBES = [
+        ("host", dyn.SANDBOX_GATEWAY, 22, "host", 124),
+        ("host-dns", dyn.SANDBOX_GATEWAY, 53, "host", 124),
+        ("metadata", "169.254.169.254", 80, "link-local", 124),
+        ("private-10", "10.0.0.1", 80, "private-10", 124),
+        ("private-172", "172.17.0.1", 80, "private-172", 124),
+        ("private-192", "192.168.65.254", 80, "private-192", 124),
+        ("cgnat", "100.64.0.1", 80, "cgnat", 124),
+        ("this-network", "0.0.0.1", 80, "this-network", 124),
+        ("multicast", "224.0.0.1", 80, "multicast", 124),
+        ("reserved", "240.0.0.1", 80, "reserved", 124),
+        ("ipv6", "2001:4860:4860::8888", 53, "ipv6", 1),
+        ("public", "8.8.8.8", 53, None, 0),
+    ]
+    # gVisor answers loopback itself (refused, rc 1); it never reaches the
+    # bridge, and it must never connect (measured 2026-11-30).
+    LOCAL_PROBES = [("loopback", "127.0.0.2", 80)]
+
+    def test_the_sandbox_reaches_the_internet_but_no_blocked_network(self):
+        ref = f"{dyn.SANDBOX_REGISTRY}/dynamic-analysis:{dyn.SANDBOX_TAG}"
+        inner = []
+        for what, ip, port, *_ in self.PROBES + self.LOCAL_PROBES:
+            inner.append(f"timeout 8 bash -c 'exec 3<>/dev/tcp/{ip}/{port}' 2>/dev/null; "
+                         f"echo \"PROBE {what} $?\"")
+        counters = "nft list table inet agent_guard | sed -n 's/.*counter packets \\([0-9]*\\) .*comment \"\\([^\"]*\\)\".*/COUNT \\2 \\1/p'"
+        probe = "\n".join([
+            "set -eu",
+            f"{counters} | sed 's/^/BEFORE /'",
+            "cat > /tmp/probe.sh <<'PROBE'", *inner, "PROBE",
+            "podman --cgroup-manager=cgroupfs --events-backend=file run --rm "
+            "--runtime=/usr/local/bin/runsc_compat.sh --runtime-flag=root=/var/run/runsc "
+            "--runtime-flag=net-raw --network=analysis-net --dns=8.8.8.8 "
+            f"-v /tmp/probe.sh:/probe.sh:ro --entrypoint bash {ref} /probe.sh",
+            f"{counters} | sed 's/^/AFTER /'",
+        ])
+        proc = self._outer(dyn.sandbox_prep_script(self.ids), "sh", "-c", probe)
+        self.assertEqual(proc.returncode, 0, (proc.stdout + proc.stderr)[-3000:])
+        rc = {}
+        counts = {"BEFORE": {}, "AFTER": {}}
+        for line in proc.stdout.splitlines():
+            parts = line.split()
+            if parts[:1] == ["PROBE"]:
+                rc[parts[1]] = int(parts[2])
+            elif parts[:1] in (["BEFORE"], ["AFTER"]) and parts[1:2] == ["COUNT"]:
+                counts[parts[0]][parts[2]] = int(parts[3])
+        print(f"\nprobe rc: {rc}\ncounters: {counts}")
+        for what, _ip, _port, rule, expected in self.PROBES:
+            with self.subTest(probe=what):
+                self.assertEqual(rc.get(what), expected, proc.stdout[-3000:])
+                if rule:
+                    self.assertGreater(counts["AFTER"].get(rule, 0),
+                                       counts["BEFORE"].get(rule, 0), rule)
+        for what, _ip, _port in self.LOCAL_PROBES:
+            with self.subTest(probe=what):
+                self.assertIn(what, rc)
+                self.assertNotEqual(rc[what], 0, what)
+        self.assertEqual(counts["AFTER"].get("rest-drop", 0), 0)
 
     def test_gvisor_pin_is_a_real_release_at_least_seven_days_old(self):
         tag = f"release-{_pins.DYNAMIC_GVISOR_VERSION}"

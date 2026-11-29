@@ -449,13 +449,16 @@ Notes the agent must respect:
   is used first.
 - `npm` / `pypi` also run the dynamic install analysis (OpenSSF
   package-analysis, same rules as MCP Stage 1b); the worst stage decides.
-  It needs Docker on every platform, about 1 GB of image plus a cache volume,
-  and a privileged container for gVisor. The first run takes a few minutes:
-  it pulls the image and builds a local copy with the pinned gVisor `runsc`
-  (needs `storage.googleapis.com`; a failed build is no verdict).
+  It needs Docker on every platform, about 3.3 GB of disk (740 MB image plus
+  a 2.5 GB cache volume, and build layers in Docker's build cache), and a
+  privileged container for gVisor. The first run builds the images from the
+  pinned package-analysis source (about 6 minutes; downloads from GitHub,
+  Docker Hub, the distributions, PyPI, npm and `storage.googleapis.com`); a
+  failed build is no verdict.
   Only one dynamic analysis runs at a time; a second one waits up to
   `AGENT_GUARD_DYNAMIC_TIMEOUT` and then gives no verdict (run scans one
-  after the other, not in parallel).
+  after the other, not in parallel). An install that never reached its
+  registry is no verdict (the recording saw nothing), not SAFE.
   `--no-dynamic` and `--allow-host` follow the same rules as for MCP scans:
   only with the user's explicit consent.
 - GuardDog `capability-*` findings are informational (nearly every library
@@ -472,8 +475,9 @@ Notes the agent must respect:
   releases of well-known projects. The `--deep` malcontent image is also
   pinned by digest; a missing image that cannot be pulled gives NO VERDICT.
   `scripts/check_image_pins.py` reports newer scanner releases and new
-  patches or end of life of the MCP sandbox runtimes; bumping a pin is a
-  manual, reviewed step.
+  patches or end of life of the MCP sandbox runtimes and of the dynamic
+  analysis images (`--actionable`: exit 1 only for what is due now);
+  bumping a pin is a manual, reviewed step.
 - cargo runs GuardDog's `crates` scan (needs Docker on Windows) plus a
   SkillSpector static scan of the crate source; the worse verdict wins.
   GuardDog's crates rules are newer and thinner than npm/PyPI — still recommend

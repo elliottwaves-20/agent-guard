@@ -119,7 +119,7 @@ Required for the normal scan/install workflow:
 
 Optional, depending on what you scan or install:
 
-- [Docker](https://docs.docker.com/get-docker/) — needed for the dynamic install analysis that npm/PyPI scans run by default (`scan_cli.py npm|pypi`, `scan_mcp.py npm|pypi`, the package path of `scan_url.py`; without Docker they end in no verdict unless you pass `--no-dynamic`), for Docker-isolated live stdio MCP checks (`scan_mcp.py ... --sandbox`), for GuardDog package scans (`scan_cli.py npm/pypi/go`) on Windows where Docker is GuardDog's only supported install (Linux/macOS can use a native `guarddog` on PATH instead), and for the optional malcontent binary analysis (`scan_cli.py binary --deep`). Skill scans, `scan_mcp.py local|remote`, and `scan_cli.py script` do not need Docker; Cargo uses GuardDog and needs Docker on Windows. The Docker daemon must be **running** first (on Windows/macOS: start Docker Desktop); `failed to connect to the docker API` means it is not. Disk: the dynamic analysis image is about 1 GB and its package cache volume (`agent-guard-dynamic-cache`) grows to a few GB; that analysis runs a **privileged** container (`--privileged --cgroupns=host`), which gVisor needs to build its own sandbox inside it.
+- [Docker](https://docs.docker.com/get-docker/) — needed for the dynamic install analysis that npm/PyPI scans run by default (`scan_cli.py npm|pypi`, `scan_mcp.py npm|pypi`, the package path of `scan_url.py`; without Docker they end in no verdict unless you pass `--no-dynamic`), for Docker-isolated live stdio MCP checks (`scan_mcp.py ... --sandbox`), for GuardDog package scans (`scan_cli.py npm/pypi/go`) on Windows where Docker is GuardDog's only supported install (Linux/macOS can use a native `guarddog` on PATH instead), and for the optional malcontent binary analysis (`scan_cli.py binary --deep`). Skill scans, `scan_mcp.py local|remote`, and `scan_cli.py script` do not need Docker; Cargo uses GuardDog and needs Docker on Windows. The Docker daemon must be **running** first (on Windows/macOS: start Docker Desktop); `failed to connect to the docker API` means it is not. Disk: the dynamic analysis image takes 740 MB and its cache volume (`agent-guard-analysis-cache`) 2.5 GB, plus build layers in Docker's build cache (see [Dynamic install analysis](#dynamic-install-analysis)); that analysis runs a **privileged** container (`--privileged --cgroupns=host`), which gVisor needs to build its own sandbox inside it.
 - `VIRUSTOTAL_API_KEY` — required for `scan_cli.py binary` (release-binary hash reputation) and optional malware-reputation checks for bundled binaries, archives, PDFs, images, and similar non-source files in MCP scans. VirusTotal's Public API is free for registered users but rate-limited (4 lookups/min); an unseen hash or an API error gives NO VERDICT (exit 2), never SAFE; see [LLM provider support](#llm-provider-support).
 - Node.js/npm — optional. Needed for locked npm MCP installs (`install_skill.py mcp-npm`, npm 11.10 or newer for `--min-release-age`), to install the Firecrawl CLI with npm, or to configure a preinstalled Node renderer for protected marketplaces.
 - Python 3.11 or newer — needed for locked PyPI and Git MCP installs (`mcp-pypi`, `mcp-git` read `uv.lock` with `tomllib`); the scanners themselves keep their own requirements.
@@ -591,11 +591,14 @@ Requirements per mode:
 Static scanners read an install script; they cannot see what it does. For npm
 and PyPI packages agent-guard therefore also installs and imports the package
 inside [OpenSSF package-analysis](https://github.com/ossf/package-analysis)
-(gVisor inside a Docker container) and judges what was recorded. The OpenSSF
-image is pinned by digest; agent-guard builds a local copy of it once
-(`agent-guard-dynamic-analysis`) that replaces its outdated gVisor `runsc` with
-the pinned release from gVisor's signed APT repository, and pulls the inner
-sandbox images by their pinned digests instead of a moving tag. The stage is **on by default** in `scan_cli.py npm|pypi`,
+(gVisor inside a Docker container) and judges what was recorded. agent-guard
+builds the analysis image (`agent-guard-dynamic-analysis`) and its inner
+sandbox images once from the pinned package-analysis source on Debian 13, with
+the pinned gVisor `runsc` from gVisor's signed APT repository, and loads the
+inner images into its cache volume; each run uses them by their recorded image
+IDs. The sandbox reaches the internet but not the host, IPv6, cloud metadata,
+private, CGNAT, loopback, multicast or reserved addresses (one nftables table,
+default drop; without it the run stops). The stage is **on by default** in `scan_cli.py npm|pypi`,
 `scan_mcp.py npm|pypi` (Stage 1b) and the package path of `scan_url.py`, where
 the install offer appears only after both stages and the pinned version is the
 one analysed.
@@ -619,7 +622,10 @@ stages (BLOCK before NO VERDICT before SAFE). The optional `execute` phase
 may end early when the package closes stdout — MCP stdio servers do — because
 OpenSSF's own script then fails; what was recorded until then is judged and the
 output says so in a `LIMIT:` line. A failed or missing install or import phase, a
-completed phase without its `Files`, `DNS`, `Sockets` or `Commands` list, a
+completed phase without its `Files`, `DNS`, `Sockets` or `Commands` list, an
+install phase without a connection to its registry (`registry.npmjs.org:443`;
+`pypi.org:443` or `files.pythonhosted.org:443`), which means the recording saw
+nothing, a
 result for another package or version, a timeout
 (`AGENT_GUARD_DYNAMIC_TIMEOUT`, default 1200 s) or missing Docker gives **no
 verdict**; `--no-dynamic` skips the stage knowingly and says so, and gives exit 2 unless `AGENT_GUARD_STATIC_ONLY=1`.
@@ -631,10 +637,20 @@ then gives no verdict. After each build or cache hit agent-guard removes older
 images (they stay in the cache volume; `AGENT_GUARD_KEEP_INNER_IMAGES=1` keeps
 the current ones, for an image scan) and every other image in the volume; a
 removal that fails is reported and does not change the verdict. The first run
-pulls the image and fills the cache (about 2–3 minutes) and builds the local
-`runsc` layer once, which needs access to gVisor's APT repository on
-`storage.googleapis.com`; a failed build gives no verdict. Later runs of small
-packages take seconds. The analysed package really reaches the network — the
+builds the images once (about 6 minutes on the test machine; it downloads the
+package-analysis source from GitHub, the pinned base images from Docker Hub and
+packages from Debian, Ubuntu, Alpine, PyPI, npm, AWS and gVisor's APT
+repository on `storage.googleapis.com`); a failed build gives no verdict. Later
+runs of small packages take well under a minute.
+
+Disk space (measured 2026-11-30): the analysis image takes 740 MB in Docker
+and the cache volume `agent-guard-analysis-cache` 2.5 GB (both inner sandbox
+images). Docker's build cache keeps the build layers, several GB; Docker
+limits it with its builder garbage collection (`builder.gc` in the Docker
+daemon settings, on Docker Desktop under Settings, Docker Engine), and
+`docker builder prune` frees it at once. Versions up to 0.6.2 used the volume
+`agent-guard-dynamic-cache` (about 4 GB); agent-guard no longer reads it, and
+`docker volume rm agent-guard-dynamic-cache` removes it. The analysed package really reaches the network — the
 sandbox holds nothing worth stealing, and what the package contacts is exactly
 what this stage reports.
 
@@ -664,9 +680,12 @@ python scripts/verify_skills_cli.py
 python scripts/verify_skills_cli.py --latest
 
 # Newer GuardDog / malcontent releases for the pinned scanner images, newer
-# patches and end of life of the MCP sandbox's Node.js, Python and uv
-# (exit 0 = up to date, 1 = newer release or [EOL], 2 = check failed):
+# patches and end of life of the MCP sandbox's Node.js, Python and uv, and of
+# the dynamic analysis images' gVisor, Debian, Go, Ubuntu, Alpine, Node.js,
+# npm and AWS CLI (exit 0 = up to date, 1 = newer release or [EOL], 2 = check failed):
 python scripts/check_image_pins.py
+# Only what is due now: a release still in its 7-day wait ([WAIT]) gives exit 0
+python scripts/check_image_pins.py --actionable
 # The malcontent build to pin for a release (newest minimal build >= 7 days old):
 python scripts/check_image_pins.py --malcontent-candidate 1.28.0
 ```

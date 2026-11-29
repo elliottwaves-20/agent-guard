@@ -26,6 +26,22 @@
   reported and never changes the verdict. The state directory falls back to
   `XDG_STATE_HOME`, then `~/.local/state`, when `LOCALAPPDATA` is empty or
   relative.
+- Dynamic analysis sandbox (#30, in progress): the inner sandbox images are
+  taken by the podman IDs recorded at load time, no longer pulled from gcr.io;
+  a missing or different ID stops before `analyze`. The sandbox network is an
+  unmanaged netavark network on a bridge set up before `analyze`, with one
+  nftables table of agent-guard's own: forward policy drop, no way to the
+  host, IPv6, link-local/metadata, private, CGNAT, loopback, this-network,
+  multicast or reserved addresses; the run stops unless the drop policy is in
+  place. `runsc --version` must also exit 0. An install phase without a
+  connection to its registry (host and port) gives no verdict instead of SAFE.
+  The OpenSSF overlay is gone (no `gcr.io/ossf-malware-analysis` image is
+  pulled any more). Disk: analysis image 740 MB, cache volume 2.5 GB; the old
+  volume `agent-guard-dynamic-cache` is no longer read and can be removed.
+- `check_image_pins.py` also reports newer patches and end of life of the
+  dynamic analysis images' Debian, Go, Ubuntu, Alpine and Node.js lines and
+  newer npm and AWS CLI releases; `--actionable` gives exit 1 only for what is
+  due now ([UPDATE], [EOL]), not for releases still in their 7-day wait.
 
 ## 0.6.2 - 2026-11-28
 

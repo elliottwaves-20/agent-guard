@@ -234,8 +234,9 @@ class FindingTests(unittest.TestCase):
                     self.assertFalse(report.complete)
                     self.assertIn(key, report.problem)
                     self.assertIn("install", report.problem)
+        # null in a phase that needs no registry connection (import) is "none".
         result = npm_clean()
-        result["Analysis"]["install"]["Sockets"] = None
+        result["Analysis"]["import"]["Sockets"] = None
         self.assertTrue(analyse(result).complete)
 
     def test_registry_of_the_other_ecosystem_is_not_allowed(self):
@@ -366,6 +367,84 @@ class CompletenessTests(unittest.TestCase):
         self.assertIn("other", report.problem)
 
 
+# Sockets and DNS of the install phase of a real run (npm is-number@7.0.0 in
+# the Debian 13 analysis image, run 20261129-161324): resolved-only entries
+# (port 0), one TLS connection to the registry and the sandbox resolver.
+REAL_NPM_SOCKETS = (
+    [(f"104.16.{i}.34", 0, ["registry.npmjs.org"]) for i in range(12)]
+    + [("104.16.7.34", 443, ["registry.npmjs.org"])]
+    + [(f"2606:4700::6810:{s}", 0, ["registry.npmjs.org"])
+       for s in ("122", "22", "222", "322", "422", "522", "622", "722", "822", "922",
+                 "a22", "b22")]
+    + [("8.8.8.8", 53, [])])
+
+
+class RegistryConnectionTests(unittest.TestCase):
+    """A clean install phase reaches its registry; a recording without that
+    connection is blind (wrong interface, no network) and gives no verdict."""
+
+    def _install(self, result, sockets):
+        result["Analysis"]["install"]["Sockets"] = [
+            {"Address": a, "Port": p, "Hostnames": list(h)} for a, p, h in sockets]
+        return result
+
+    def test_the_real_install_recording_is_safe(self):
+        result = self._install(npm_clean(), REAL_NPM_SOCKETS)
+        report = analyse(result)
+        self.assertTrue(report.complete, report.problem)
+        self.assertEqual(report.findings, [])
+
+    def test_no_registry_connection_in_the_install_phase_is_no_verdict(self):
+        for sockets in ([], [("104.16.0.34", 0, ["registry.npmjs.org"]), ("8.8.8.8", 53, [])],
+                        None):
+            with self.subTest(sockets=sockets):
+                result = npm_clean()
+                if sockets is None:
+                    result["Analysis"]["install"]["Sockets"] = None
+                else:
+                    self._install(result, sockets)
+                report = analyse(result)
+                self.assertFalse(report.complete)
+                self.assertIn("registry.npmjs.org:443", report.problem)
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(dyn.verdict(report), 2)
+
+    def test_the_registry_on_another_port_does_not_count(self):
+        result = self._install(npm_clean(), [("104.16.7.34", 80, ["registry.npmjs.org"])])
+        report = analyse(result)
+        self.assertFalse(report.complete)
+        self.assertIn("install: connection to 104.16.7.34:80 (registry.npmjs.org)",
+                      report.findings)
+
+    def test_an_address_without_the_registry_name_does_not_count(self):
+        result = self._install(npm_clean(), [("104.16.7.34", 443, [])])
+        self.assertFalse(analyse(result).complete)
+
+    def test_an_allowed_host_is_no_registry(self):
+        result = self._install(npm_clean(), [("140.82.121.3", 443, ["github.com"])])
+        report = analyse(result, allow=("github.com",))
+        self.assertFalse(report.complete)
+        self.assertEqual(report.findings, [])
+
+    def test_the_other_ecosystems_registry_does_not_count(self):
+        result = self._install(npm_clean(), [("151.101.0.223", 443, ["pypi.org"])])
+        self.assertFalse(analyse(result).complete)
+
+    def test_either_pypi_host_counts(self):
+        for host in ("pypi.org", "files.pythonhosted.org"):
+            with self.subTest(host=host):
+                result = pypi_clean()
+                result["Analysis"]["install"]["Sockets"] = [
+                    {"Address": "151.101.0.223", "Port": 443, "Hostnames": [host]}]
+                report = analyse(result, "pypi")
+                self.assertTrue(report.complete, report.problem)
+
+    def test_only_the_install_phase_needs_the_registry(self):
+        result = npm_clean()
+        self.assertEqual(result["Analysis"]["import"]["Sockets"], [])
+        self.assertTrue(analyse(result).complete)
+
+
 class VerdictTests(unittest.TestCase):
     def verdict(self, report):
         out = io.StringIO()
@@ -395,16 +474,17 @@ class VerdictTests(unittest.TestCase):
 class RunTests(unittest.TestCase):
     """Docker invocation, faked."""
 
+    IDS = {"dynamic-analysis": "a" * 64, "static-analysis": "b" * 64}
+
+    def _argv(self, *args, **kw):
+        return dyn.docker_argv(*args, ids=self.IDS, **kw)
+
     def test_argv_is_pinned_and_writes_only_to_a_temp_dir(self):
-        argv = dyn.docker_argv("npm", "is-number", "7.0.0", Path("/tmp/out"))
+        argv = self._argv("npm", "is-number", "7.0.0", Path("/tmp/out"))
         joined = " ".join(argv)
-        self.assertIn("@sha256:", dyn.BASE_IMAGE)
-        self.assertIn(f"FROM {dyn.BASE_IMAGE}\n", dyn.DYNAMIC_DOCKERFILE)
-        self.assertIn(f"runsc={dyn.GVISOR_VERSION}", dyn.DYNAMIC_DOCKERFILE)
         self.assertIn(dyn.analysis_image(), argv)
         self.assertIn("--privileged", argv)
         self.assertIn("--rm", argv)
-        self.assertIn(f"{dyn.CACHE_VOLUME}:/var/lib/containers", joined)
         self.assertEqual(argv[argv.index("-ecosystem") + 1], "npm")
         self.assertEqual(argv[argv.index("-package") + 1], "is-number")
         self.assertEqual(argv[argv.index("-version") + 1], "7.0.0")
@@ -415,10 +495,14 @@ class RunTests(unittest.TestCase):
             source = m.rsplit(":", 1)[0]
             self.assertTrue(source.startswith(str(Path("/tmp/out"))) or source in (
                 dyn.CACHE_VOLUME, "/tmp"), m)
+        # The only named volume is the new cache, never podman 3.4's old one.
+        self.assertEqual([m for m in mounts if not m.startswith(("/", str(Path("/tmp/out"))))],
+                         ["agent-guard-analysis-cache:/var/lib/containers"])
+        self.assertNotIn("agent-guard-dynamic-cache", joined)
 
-    def test_inner_sandbox_images_are_pulled_by_digest_before_analyze(self):
+    def test_inner_images_are_tagged_from_the_recorded_ids_before_analyze(self):
         name = "x;touch /pwn"
-        argv = dyn.docker_argv("npm", name, "1.0.0", Path("/tmp/out"))
+        argv = self._argv("npm", name, "1.0.0", Path("/tmp/out"))
         self.assertIn("-nopull", argv)
         i = argv.index(dyn.analysis_image())
         self.assertEqual(argv[i + 1:i + 3], ["sh", "-c"])
@@ -427,50 +511,140 @@ class RunTests(unittest.TestCase):
         self.assertTrue(script.startswith("set -eu\n"), script)
         self.assertNotIn(name, script)
         self.assertEqual(argv[argv.index("-package") + 1], name)
-        self.assertEqual(set(_pins.DYNAMIC_SANDBOX_IMAGES), {"dynamic-analysis", "static-analysis"})
-        for image, digest in _pins.DYNAMIC_SANDBOX_IMAGES.items():
-            ref = f"{dyn.SANDBOX_REGISTRY}/{image}"
-            self.assertIn(f"podman pull -q {ref}@{digest}", script)
-            self.assertIn(f"podman tag {ref}@{digest} {ref}:{dyn.SANDBOX_TAG}", script)
-            self.assertIn(f"podman image inspect --format '{{{{.Digest}}}}' {ref}:{dyn.SANDBOX_TAG})\" = {digest}", script)
+        self.assertNotIn("podman pull", script)
+        self.assertNotIn("gcr.io/ossf-malware-analysis/analysis", script)
+        for image, image_id in self.IDS.items():
+            ref = f"{dyn.SANDBOX_REGISTRY}/{image}:{dyn.SANDBOX_TAG}"
+            self.assertIn(f"podman tag {image_id} {ref}", script)
+            self.assertIn(f"podman image inspect --format '{{{{.Id}}}}' {ref})\" = {image_id} ]",
+                          script)
         self.assertTrue(script.rstrip().endswith('exec "$@"'), script)
 
+    def test_only_podman_ids_reach_the_prep_script(self):
+        for ids in ({}, {"dynamic-analysis": "a" * 64},
+                    {"dynamic-analysis": "a" * 64, "static-analysis": "b" * 63},
+                    {"dynamic-analysis": "a" * 64, "static-analysis": "$(touch /pwn)"},
+                    dict(self.IDS, extra="c" * 64)):
+            with self.subTest(ids=ids):
+                with self.assertRaises(ValueError):
+                    dyn.sandbox_prep_script(ids)
+
     def test_prep_script_refuses_runsc_below_the_floor_before_analyze(self):
-        script = dyn.sandbox_prep_script({})
+        script = dyn.sandbox_prep_script(self.IDS)
         floor = _pins.VERSION_FLOORS["gvisor-runsc"][0]
-        self.assertIn("runsc --version", script)
+        self.assertTrue(script.startswith("set -eu\n" + dyn.runsc_check(floor)), script)
         self.assertIn(floor, script)
+        self.assertLess(script.index("runsc --version"), script.index("podman tag"))
         self.assertLess(script.index("runsc --version"), script.index('exec "$@"'))
 
-    @unittest.skipUnless(__import__("shutil").which("sh") and __import__("shutil").which("sort"),
-                         "needs a POSIX sh with sort")
+    def _sh(self, script, functions="", path_dir=None):
+        sh = shutil.which("sh")
+        if sh is None or shutil.which("sort") is None:
+            self.skipTest("needs a POSIX sh with sort")
+        env = dict(os.environ)
+        if path_dir is not None:
+            env["PATH"] = str(path_dir) + os.pathsep + os.environ["PATH"]
+        return subprocess.run([sh, "-c", functions + script, "sh", "echo", "reached"],
+                              capture_output=True, text=True, env=env, timeout=60)
+
     def test_prep_script_refuses_unreadable_runsc_versions(self):
-        # The real script in a real sh; only `runsc` is a stand-in, because the
+        # The real check in a real sh; only `runsc` is a stand-in, because the
         # real one cannot print an unreadable version (the real runsc run is in
         # test_dynamic_image). sort -V alone ranks text after numbers.
         with tempfile.TemporaryDirectory() as tmp:
             bindir = Path(tmp)
             runsc = bindir / "runsc"
-            script = dyn.sandbox_prep_script({}, runsc_floor="20261116.0")
-            for line, passes in (("runsc version release-20261116.0", True),
-                                 ("runsc version release-20270101.3", True),
-                                 ("runsc version release-20261115.0", False),
-                                 ("runsc version release-abc", False),
-                                 ("runsc version release-nightly", False),
-                                 ("runsc version release-x20261001.0", False),
-                                 ("runsc version release-20261116.0-rc1", False),
-                                 ("runsc version release-20261116..0", False),
-                                 ("runsc version", False)):
-                with self.subTest(line=line):
-                    runsc.write_text(f"#!/bin/sh\necho '{line}'\n", encoding="utf-8", newline="\n")
+            script = "set -eu\n" + dyn.runsc_check("20261116.0") + 'exec "$@"\n'
+            for line, rc, passes in (("runsc version release-20261116.0", 0, True),
+                                     ("runsc version release-20270101.3", 0, True),
+                                     ("runsc version release-20261116.0", 1, False),
+                                     ("runsc version release-20270101.3", 2, False),
+                                     ("runsc version release-20261115.0", 0, False),
+                                     ("runsc version release-abc", 0, False),
+                                     ("runsc version release-nightly", 0, False),
+                                     ("runsc version release-x20261001.0", 0, False),
+                                     ("runsc version release-20261116.0-rc1", 0, False),
+                                     ("runsc version release-20261116..0", 0, False),
+                                     ("runsc version", 0, False)):
+                with self.subTest(line=line, rc=rc):
+                    runsc.write_text(f"#!/bin/sh\necho '{line}'\nexit {rc}\n",
+                                     encoding="utf-8", newline="\n")
                     runsc.chmod(0o755)
-                    env = {**os.environ, "PATH": str(bindir) + os.pathsep + os.environ["PATH"]}
-                    done = subprocess.run(["sh", "-c", script, "sh", "echo", "reached"],
-                                          capture_output=True, text=True, env=env, timeout=60)
+                    done = self._sh(script, path_dir=bindir)
                     self.assertEqual("reached" in done.stdout, passes, done.stderr)
                     if not passes:
                         self.assertEqual(done.returncode, 3, done.stderr)
                         self.assertIn("20261116.0", done.stderr)
+
+    def _fake_podman(self, answers):
+        """A podman stand-in: `image inspect` prints the ID `answers` gives for
+        the asked reference (or nothing, exit 1); every call is echoed to stderr."""
+        cases = "".join(f'    "{ref}") echo {image_id} ;;\n' for ref, image_id in answers.items())
+        return ("podman() {\n  echo \"podman $*\" >&2\n"
+                '  if [ "$1 $2" = "image inspect" ]; then\n'
+                '    eval "last=\\${$#}"\n'
+                f'    case "$last" in\n{cases}    *) return 1 ;;\n    esac\n  fi\n}}\n')
+
+    def test_a_wrong_or_missing_image_id_stops_before_analyze(self):
+        refs = {name: f"{dyn.SANDBOX_REGISTRY}/{name}:{dyn.SANDBOX_TAG}" for name in self.IDS}
+        good = {**{i: i for i in self.IDS.values()}, **{refs[n]: i for n, i in self.IDS.items()}}
+        script = "set -eu\n" + dyn.inner_image_check(self.IDS) + 'exec "$@"\n'
+        done = self._sh(script, self._fake_podman(good))
+        self.assertIn("reached", done.stdout, done.stderr)
+        self.assertIn(f"podman tag {'a' * 64} {refs['dynamic-analysis']}", done.stderr)
+        for broken in ({"b" * 64: None}, {refs["static-analysis"]: "c" * 64}):
+            with self.subTest(broken=broken):
+                answers = dict(good)
+                for ref, image_id in broken.items():
+                    if image_id is None:
+                        del answers[ref]
+                    else:
+                        answers[ref] = image_id
+                done = self._sh(script, self._fake_podman(answers))
+                self.assertNotIn("reached", done.stdout)
+                self.assertNotEqual(done.returncode, 0)
+
+    def test_the_network_check_stops_without_a_drop_policy(self):
+        check = dyn.POLICY_CHECK
+        self.assertIn(check, dyn.sandbox_prep_script(self.IDS))
+        script = dyn.sandbox_prep_script(self.IDS)
+        self.assertLess(script.index("nft -f -"), script.index(check))
+        self.assertLess(script.index(check), script.index('exec "$@"'))
+        for policy, passes in (("drop", True), ("accept", False)):
+            with self.subTest(policy=policy):
+                nft = ('nft() { echo "table inet agent_guard { chain forward { type filter '
+                       f'hook forward priority filter - 10; policy {policy}; }} }}"; }}\n')
+                done = self._sh(f"set -eu\n{check}\nexec \"$@\"\n", nft)
+                self.assertEqual("reached" in done.stdout, passes, done.stderr)
+
+    def test_the_rules_drop_every_blocked_network_and_the_host(self):
+        rules = dyn.nft_rules()
+        self.assertIn("hook forward priority filter - 10; policy drop;", rules)
+        for comment, net in dyn.BLOCKED_NETWORKS:
+            self.assertIn(f'iifname "cni-analysis" ip daddr {net} counter drop comment "{comment}"',
+                          rules)
+        nets = {net for _c, net in dyn.BLOCKED_NETWORKS}
+        for net in ("169.254.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                    "100.64.0.0/10", "0.0.0.0/8", "127.0.0.0/8", "224.0.0.0/4", "240.0.0.0/4"):
+            self.assertIn(net, nets)
+        self.assertIn('iifname "cni-analysis" counter drop comment "host"', rules)
+        self.assertIn('iifname "cni-analysis" meta nfproto ipv6 counter drop comment "ipv6"', rules)
+        self.assertIn("ip saddr != 172.16.16.0/24 counter drop", rules)
+        # Every drop comes before the one accept of the sandbox's way out.
+        accept = rules.index('counter accept comment "egress"')
+        for comment, _net in dyn.BLOCKED_NETWORKS:
+            self.assertLess(rules.index(f'comment "{comment}"'), accept)
+
+    def test_the_network_comes_up_unmanaged_on_the_bridge_analyze_listens_on(self):
+        script = dyn.sandbox_prep_script(self.IDS)
+        self.assertIn("podman network create --disable-dns --interface-name cni-analysis "
+                      "--subnet 172.16.16.0/24 --gateway 172.16.16.1 --opt mode=unmanaged "
+                      "analysis-net", script)
+        self.assertIn("ip link set cni-analysis address 02:00:ac:10:10:01", script)
+        self.assertIn("echo 1 > /proc/sys/net/ipv6/conf/cni-analysis/disable_ipv6", script)
+        self.assertIn("ip addr add 172.16.16.1/24 dev cni-analysis", script)
+        self.assertLess(script.index("podman network create"), script.index("ip addr add"))
+        self.assertLess(script.index("podman tag"), script.index("podman network create"))
 
     def test_run_refuses_a_gvisor_pin_below_the_floor(self):
         buf = io.StringIO()
@@ -481,8 +655,18 @@ class RunTests(unittest.TestCase):
         self.assertIn("20260216.0", buf.getvalue())
 
     def test_without_version_no_version_flag(self):
-        argv = dyn.docker_argv("pypi", "six", None, Path("/tmp/out"))
+        argv = self._argv("pypi", "six", None, Path("/tmp/out"))
         self.assertNotIn("-version", argv)
+
+    def test_run_without_recorded_ids_gives_no_verdict(self):
+        out = io.StringIO()
+        with patch.object(dyn._exe, "which", return_value="docker"), \
+             patch.object(dyn, "build_analysis_image", return_value="agent-guard-dynamic-analysis:test"), \
+             patch.object(dyn, "_read_state", return_value=None), \
+             patch.object(dyn, "run_bounded", side_effect=AssertionError("must not analyse")), \
+             redirect_stdout(out):
+            self.assertEqual(dyn.run("npm", "is-number@7.0.0"), 2)
+        self.assertIn("NO VERDICT", out.getvalue())
 
     def test_missing_docker_gives_no_verdict_with_hint(self):
         out = io.StringIO()
@@ -513,6 +697,7 @@ class RunTests(unittest.TestCase):
         out = io.StringIO()
         with patch.object(dyn._exe, "which", return_value="docker"), \
              patch.object(dyn, "build_analysis_image", return_value="agent-guard-dynamic-analysis:test"), \
+             patch.object(dyn, "_read_state", return_value=RunTests.IDS), \
              patch.object(dyn, "run_bounded", side_effect=fake), redirect_stdout(out):
             code = dyn.run("npm", "is-number@7.0.0")
         self.assertEqual(code, 0, out.getvalue())
@@ -521,6 +706,7 @@ class RunTests(unittest.TestCase):
         out = io.StringIO()
         with patch.object(dyn._exe, "which", return_value="docker"), \
              patch.object(dyn, "build_analysis_image", return_value="agent-guard-dynamic-analysis:test"), \
+             patch.object(dyn, "_read_state", return_value=RunTests.IDS), \
              patch.object(dyn, "run_bounded",
                           return_value=subprocess.CompletedProcess([], 1, "", "boom")), \
              redirect_stdout(out):
@@ -531,6 +717,7 @@ class RunTests(unittest.TestCase):
         out = io.StringIO()
         with patch.object(dyn._exe, "which", return_value="docker"), \
              patch.object(dyn, "build_analysis_image", return_value="agent-guard-dynamic-analysis:test"), \
+             patch.object(dyn, "_read_state", return_value=RunTests.IDS), \
              patch.object(dyn, "run_bounded", side_effect=subprocess.TimeoutExpired([], 5)), \
              patch.object(dyn, "_remove") as remove, redirect_stdout(out):
             self.assertEqual(dyn.run("npm", "is-number"), 2)
@@ -815,6 +1002,7 @@ class VolumeLockTests(_StateDir, unittest.TestCase):
 
         with patch.object(dyn._exe, "which", return_value="docker"), \
              patch.object(dyn, "build_analysis_image", side_effect=build), \
+             patch.object(dyn, "_read_state", return_value=RunTests.IDS), \
              patch.object(dyn, "run_bounded", side_effect=container), \
              redirect_stdout(io.StringIO()):
             self.assertEqual(dyn.run("npm", "is-number@7.0.0"), 2)

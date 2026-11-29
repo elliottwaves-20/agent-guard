@@ -123,20 +123,14 @@ SANDBOX_UV_IMAGE = ("ghcr.io/astral-sh/uv:0.13.9@sha256:"
                     "d3b601f0c7b118bc1753febf7c41cc80981df678445e0254284eecf84db79a7d")
 
 # OpenSSF package-analysis (dynamic install analysis, scripts/_dynamic.py).
-# Upstream rel-38 (2026-05-20) ships gVisor runsc 20260216.0, which is affected
-# by CVE-2026-95702 (VFS UAF with code execution in the sentry, fixed in
-# 20260831.0). We pin the base image by digest and build a thin local overlay
-# that upgrades runsc from gVisor's signed APT repository to the newest release
-# at least 7 days old. `analyze` names its inner sandbox images only by tag, so
-# each run first pulls them by these digests, tags them as DYNAMIC_SANDBOX_TAG
-# and starts `analyze -nopull` (digests of rel-38, checked 2026-11-28).
-DYNAMIC_BASE_IMAGE = ("gcr.io/ossf-malware-analysis/analysis@sha256:"
-                      "1f3104f3f0cfddeaf62f0952d663e129cb5efe38486766e676fb926fa84c4c27")
+# agent-guard builds the analysis image and both inner sandbox images itself
+# from the source pinned below (agent-guard#30); OpenSSF's own images (rel-38:
+# Ubuntu 22.04, gVisor runsc 20260216.0 with CVE-2026-95702) are not used.
+# `analyze` names its inner sandbox images only by tag: each run tags the
+# loaded images by their recorded podman IDs as DYNAMIC_SANDBOX_TAG and starts
+# `analyze -nopull`. gVisor runsc comes from gVisor's signed APT repository,
+# the newest release at least 7 days old.
 DYNAMIC_SANDBOX_TAG = "rel-38"
-DYNAMIC_SANDBOX_IMAGES = {
-    "dynamic-analysis": "sha256:d90cdfac786491580614b9cefd0d12223131528c476de331842336c145bef5a7",
-    "static-analysis": "sha256:4090d93047421928630df0bd9a54ad38bdff681ff2cfb0dfd112f1d9ed1efdec",
-}
 DYNAMIC_GVISOR_VERSION = "20261116.0"  # release-20261116.0, published 2026-11-17
 
 # Locally built analysis image (agent-guard#30): the build files in

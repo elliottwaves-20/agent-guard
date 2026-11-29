@@ -52,28 +52,16 @@ import _pins
 import _url_resolver
 from _skillspector import run_bounded
 
-# OpenSSF package-analysis base image (rel-38, 2026-05-20), pinned by digest,
-# overlaid locally with the pinned gVisor runsc release (scripts/_pins.py).
-BASE_IMAGE = _pins.DYNAMIC_BASE_IMAGE
+# The analysis image is built locally from the pinned package-analysis source
+# (agent-guard#30, scripts/_pins.py). analyze expects its inner sandbox images
+# under SANDBOX_REGISTRY with the tag SANDBOX_TAG; they are never pulled.
 SANDBOX_TAG = _pins.DYNAMIC_SANDBOX_TAG
 SANDBOX_REGISTRY = "gcr.io/ossf-malware-analysis"
 GVISOR_VERSION = _pins.DYNAMIC_GVISOR_VERSION
-GVISOR_SUITE = GVISOR_VERSION.split(".", 1)[0]
 DOCKER_IMAGE = "agent-guard-dynamic-analysis"
-# Build files of the locally built analysis image (agent-guard#30); their ARGs
-# come from build_args(), and analysis_image() hashes them into the tag.
+# Build files of the analysis image; their ARGs come from build_args(), and
+# analysis_image() hashes them into the tag.
 IMAGE_DIR = Path(__file__).resolve().parent / "dynamic_image"
-DYNAMIC_DOCKERFILE = (
-    f"FROM {BASE_IMAGE}\n"
-    f'RUN echo "deb [signed-by=/etc/apt/keyrings/gvisor.key] '
-    f'https://storage.googleapis.com/gvisor/releases {GVISOR_SUITE} main" '
-    f"> /etc/apt/sources.list.d/gvisor.list \\\n"
-    f' && apt-get update -o Dir::Etc::sourcelist="sources.list.d/gvisor.list" '
-    f'-o Dir::Etc::sourceparts="-" -o APT::Get::List-Cleanup="0" \\\n'
-    f" && apt-get install -y runsc={GVISOR_VERSION} \\\n"
-    f' && runsc --version | grep -Fq "release-{GVISOR_VERSION}" \\\n'
-    f" && rm -rf /var/lib/apt/lists/*\n"
-)
 # podman storage of the analysis image: build_analysis_image loads the inner
 # sandbox images (SANDBOX_BUILDS) into it once. A new name since podman 5 must
 # not open the podman 3.4 storage of the old agent-guard-dynamic-cache (#30).
@@ -270,6 +258,21 @@ def _analyse(result: dict, ecosystem: str, allow_hosts, expect_name: str | None)
         lowered = {value.lower() for value in planted}
         if any(value in host for host in lookups for value in lowered):
             finding(f"{name}: planted credential leaves in a DNS lookup")
+
+    # Every real install reaches its registry. A completed install phase
+    # without that connection means the recording saw nothing (capture on the
+    # wrong interface, no network): judging it would read as SAFE.
+    registry = _egress.parse_allow(REGISTRY_HOSTS[ecosystem])
+    install = analysis.get("install") or {}
+    reached = any((h.rstrip(".").lower(), sock.get("Port")) in registry
+                  for sock in install.get("Sockets") or [] for h in sock.get("Hostnames") or [])
+    if install.get("Status") == "completed" and not reached:
+        report.complete = False
+        report.problem = "; ".join(filter(None, [
+            report.problem,
+            "the install phase recorded no connection to the registry ("
+            + ", ".join(f"{h}:{p}" for h, p in sorted(registry))
+            + "), so the recording cannot be trusted"]))
     return report
 
 
@@ -660,34 +663,138 @@ def build_analysis_image() -> str:
     return tag
 
 
-def sandbox_prep_script(images=None, tag: str = SANDBOX_TAG, runsc_floor: str | None = None) -> str:
-    """Shell script run before `analyze -nopull`: stop unless the image's runsc
-    meets its floor (_pins.VERSION_FLOORS), then pull each inner sandbox image by
-    its pinned digest, tag it as `tag` and check the tag. Without the tag, podman
-    would pull `tag` from the registry on its own (`--pull=missing`)."""
-    images = _pins.DYNAMIC_SANDBOX_IMAGES if images is None else images
-    floor = _pins.VERSION_FLOORS["gvisor-runsc"][0] if runsc_floor is None else runsc_floor
+# -- the sandbox network (netavark unmanaged + our own nftables table) ----------
+# analyze (rel-38) creates the bridge cni-analysis itself and captures on it.
+# netavark 1.14 assigns no address to a bridge that already exists and its own
+# firewall would never run rel-38's iptables chain CNI-ADMIN (#30, Task 1):
+# so the network is unmanaged, the bridge is set up here, and one table of our
+# own does forwarding, masquerade and every block, fail-closed.
+BRIDGE = "cni-analysis"
+SANDBOX_SUBNET = "172.16.16.0/24"
+SANDBOX_GATEWAY = "172.16.16.1"
+BRIDGE_MAC = "02:00:ac:10:10:01"  # locally administered, the same on every start
+# IPv4 destinations the sandbox must never reach, one counted rule each.
+BLOCKED_NETWORKS = (
+    ("this-network", "0.0.0.0/8"),
+    ("loopback", "127.0.0.0/8"),
+    ("link-local", "169.254.0.0/16"),
+    ("private-10", "10.0.0.0/8"),
+    ("private-172", "172.16.0.0/12"),
+    ("private-192", "192.168.0.0/16"),
+    ("cgnat", "100.64.0.0/10"),
+    ("multicast", "224.0.0.0/4"),
+    ("reserved", "240.0.0.0/4"),
+)
+# Stops the prep script unless the forward chain drops by default.
+POLICY_CHECK = "nft list chain inet agent_guard forward | grep -q 'policy drop;'"
+
+
+def nft_rules() -> str:
+    """Forward policy drop: only the sandbox's way out and the answers to it
+    pass. A drop in a base chain is final even if another table accepts."""
+    blocks = "\n".join(
+        f'    iifname "{BRIDGE}" ip daddr {net} counter drop comment "{comment}"'
+        for comment, net in BLOCKED_NETWORKS)
+    return f"""table inet agent_guard {{
+  chain input {{
+    type filter hook input priority filter - 10; policy accept;
+    iifname "{BRIDGE}" meta nfproto ipv6 counter drop comment "host-ipv6"
+    iifname "{BRIDGE}" counter drop comment "host"
+  }}
+  chain forward {{
+    type filter hook forward priority filter - 10; policy drop;
+    iifname "{BRIDGE}" meta nfproto ipv6 counter drop comment "ipv6"
+    iifname "{BRIDGE}" ip saddr != {SANDBOX_SUBNET} counter drop comment "foreign-source"
+{blocks}
+    iifname "{BRIDGE}" oifname != "{BRIDGE}" counter accept comment "egress"
+    oifname "{BRIDGE}" ct state established,related counter accept comment "reply"
+    counter comment "rest-drop"
+  }}
+  chain postrouting {{
+    type nat hook postrouting priority srcnat; policy accept;
+    ip saddr {SANDBOX_SUBNET} oifname != "{BRIDGE}" counter masquerade comment "masquerade"
+  }}
+}}
+"""
+
+
+def network_script() -> str:
+    """Part of the prep script (set -eu: any failure stops before analyze).
+    Order as measured: create the network first, then address the bridge."""
+    return "\n".join([
+        "podman network rm -f analysis-net >/dev/null 2>&1 || true",
+        f"podman network create --disable-dns --interface-name {BRIDGE} "
+        f"--subnet {SANDBOX_SUBNET} --gateway {SANDBOX_GATEWAY} --opt mode=unmanaged "
+        "analysis-net >/dev/null",
+        f"ip link add name {BRIDGE} type bridge",
+        f"ip link set {BRIDGE} address {BRIDGE_MAC}",
+        f"echo 1 > /proc/sys/net/ipv6/conf/{BRIDGE}/disable_ipv6",
+        f"ip link set {BRIDGE} up",
+        "ip link add dev cnidummy0 type dummy",
+        "echo 1 > /proc/sys/net/ipv6/conf/cnidummy0/disable_ipv6",
+        f"ip link set dev cnidummy0 master {BRIDGE}",
+        "ip link set cnidummy0 up",
+        f"ip addr add {SANDBOX_GATEWAY}/24 dev {BRIDGE}",
+        "echo 1 > /proc/sys/net/ipv4/ip_forward",
+        "if nft list table inet agent_guard >/dev/null 2>&1; then "
+        "nft delete table inet agent_guard; fi",
+        "nft -f - <<'NFT'",
+        nft_rules().rstrip("\n"),
+        "NFT",
+        POLICY_CHECK,
+    ]) + "\n"
+
+
+def runsc_check(floor: str) -> str:
+    """Stop (exit 3) unless `runsc --version` succeeds and names a release of
+    at least `floor`. Only digits and single dots count as readable, as in
+    _pins.version_tuple: sort -V would rank any text after numbers."""
     _pins.version_tuple(floor)  # only a numeric floor reaches the shell
-    lines = ["set -eu",
-             "v=$(runsc --version | sed -n 's/^runsc version release-//p')",
-             # Only digits and single dots count as readable, as in
-             # _pins.version_tuple: sort -V would rank any text after numbers.
-             'case "$v" in ""|*[!0-9.]*|.*|*.|*..*) v_ok=0 ;; *) v_ok=1 ;; esac',
-             # sort -V -C succeeds only when floor <= v (already in version order).
-             f'if [ "$v_ok" != 1 ] || ! {{ echo {floor}; echo "$v"; }} | sort -V -C; then',
-             f'  echo "agent-guard: runsc ${{v:-unknown}} is unreadable or below the required {floor}" >&2; exit 3',
-             "fi"]
-    for image, digest in images.items():
-        ref = f"{SANDBOX_REGISTRY}/{image}"
-        lines += [f"podman pull -q {ref}@{digest} >/dev/null",
-                  f"podman tag {ref}@{digest} {ref}:{tag}",
-                  f"[ \"$(podman image inspect --format '{{{{.Digest}}}}' {ref}:{tag})\" = {digest} ]"]
-    lines.append('exec "$@"')
+    return "\n".join([
+        # The exit code of runsc counts: a crashing runsc that still printed
+        # a version line is no usable runtime.
+        "if ! runsc_out=$(runsc --version 2>&1); then v=; else",
+        "  v=$(printf '%s\\n' \"$runsc_out\" | sed -n 's/^runsc version release-//p'); fi",
+        'case "$v" in ""|*[!0-9.]*|.*|*.|*..*) v_ok=0 ;; *) v_ok=1 ;; esac',
+        # sort -V -C succeeds only when floor <= v (already in version order).
+        f'if [ "$v_ok" != 1 ] || ! {{ echo {floor}; echo "$v"; }} | sort -V -C; then',
+        f'  echo "agent-guard: runsc ${{v:-unknown}} failed, is unreadable or below the '
+        f'required {floor}" >&2; exit 3',
+        "fi",
+    ]) + "\n"
+
+
+def _checked_ids(ids: dict) -> dict:
+    if (not isinstance(ids, dict) or sorted(ids) != sorted(SANDBOX_BUILDS)
+            or not all(isinstance(v, str) and _PODMAN_ID.fullmatch(v) for v in ids.values())):
+        raise ValueError("the prep script needs one podman ID per inner sandbox image")
+    return ids
+
+
+def inner_image_check(ids: dict, tag: str = SANDBOX_TAG) -> str:
+    """Tag each inner image, found by its recorded podman ID in the volume, as
+    analyze expects it (`-image-tag`, `-nopull`) and check the tag points there."""
+    lines = []
+    for name, image_id in sorted(_checked_ids(ids).items()):
+        ref = f"{SANDBOX_REGISTRY}/{name}:{tag}"
+        lines += [f"[ \"$(podman image inspect --format '{{{{.Id}}}}' {image_id})\" = {image_id} ]",
+                  f"podman tag {image_id} {ref}",
+                  f"[ \"$(podman image inspect --format '{{{{.Id}}}}' {ref})\" = {image_id} ]"]
     return "\n".join(lines) + "\n"
 
 
+def sandbox_prep_script(ids: dict, runsc_floor: str | None = None) -> str:
+    """Shell script run before `analyze -nopull`: the runsc floor
+    (_pins.VERSION_FLOORS), the inner images by their recorded podman IDs,
+    then the sandbox network with its blocks. Any failure stops before analyze."""
+    floor = _pins.VERSION_FLOORS["gvisor-runsc"][0] if runsc_floor is None else runsc_floor
+    return ("set -eu\n" + runsc_check(floor) + inner_image_check(ids) + network_script()
+            + 'exec "$@"\n')
+
+
 def docker_argv(ecosystem: str, name: str, version: str | None, out: Path,
-                container: str = "agent-guard-dynamic", image: str | None = None) -> list:
+                container: str = "agent-guard-dynamic", image: str | None = None, *,
+                ids: dict) -> list:
     argv = ["docker", "run", "--cgroupns=host", "--privileged", "--rm", "--name", container,
             "-v", f"{CACHE_VOLUME}:/var/lib/containers", "-v", "/tmp",
             "-v", f"{out / 'results'}:/results",
@@ -695,7 +802,7 @@ def docker_argv(ecosystem: str, name: str, version: str | None, out: Path,
             "-v", f"{out / 'writes'}:/writeResults",
             "-v", f"{out / 'analyzed'}:/analyzedPackages",
             "-v", f"{out / 'strace'}:/straceLogs",
-            image or analysis_image(), "sh", "-c", sandbox_prep_script(), "sh",
+            image or analysis_image(), "sh", "-c", sandbox_prep_script(ids), "sh",
             "analyze", "-ecosystem", ecosystem, "-package", name]
     if version:
         argv += ["-version", version]
@@ -746,6 +853,9 @@ def _run_locked(ecosystem: str, spec: str, allow_hosts) -> int:
         image = build_analysis_image()
     except (OSError, RuntimeError) as exc:
         return _no_verdict(str(exc))
+    ids = _read_state(state_path(image))
+    if ids is None:
+        return _no_verdict(f"no recorded sandbox image IDs in {state_path(image)}")
     name, version = split_spec(ecosystem, spec)
     container = "agent-guard-dynamic-" + uuid.uuid4().hex
     print(f"  dynamic install analysis in OpenSSF sandbox ({ecosystem} {name}"
@@ -755,7 +865,8 @@ def _run_locked(ecosystem: str, spec: str, allow_hosts) -> int:
         for sub in ("results", "static", "writes", "analyzed", "strace"):
             (out / sub).mkdir()
         try:
-            proc = run_bounded(docker_argv(ecosystem, name, version, out, container, image=image),
+            proc = run_bounded(docker_argv(ecosystem, name, version, out, container,
+                                           image=image, ids=ids),
                                timeout=TIMEOUT)
         except subprocess.TimeoutExpired:
             _remove(container)

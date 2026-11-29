@@ -134,13 +134,46 @@ class PinTests(unittest.TestCase):
         self.assertEqual(tag, _pins.GUARDDOG_VERSION)
 
     def test_dynamic_analysis_pins_are_digest_and_release_pinned(self):
-        import re
-        self.assertRegex(_pins.DYNAMIC_BASE_IMAGE, r"^[a-z0-9.\-/]+@sha256:[0-9a-f]{64}$")
         self.assertRegex(_pins.DYNAMIC_GVISOR_VERSION, r"^\d{8}\.\d+$")
         self.assertRegex(_pins.DYNAMIC_SANDBOX_TAG, r"^rel-\d+$")
-        self.assertEqual(set(_pins.DYNAMIC_SANDBOX_IMAGES), {"dynamic-analysis", "static-analysis"})
-        for digest in _pins.DYNAMIC_SANDBOX_IMAGES.values():
-            self.assertRegex(digest, r"^sha256:[0-9a-f]{64}$")
+        # The OpenSSF overlay is gone: no pulled analysis or sandbox image.
+        for gone in ("DYNAMIC_BASE_IMAGE", "DYNAMIC_SANDBOX_IMAGES"):
+            self.assertFalse(hasattr(_pins, gone), gone)
+
+    def test_every_analysis_pin_has_the_shape_of_its_kind(self):
+        # Each ANALYSIS_* pin falls under exactly one rule, so a new pin cannot
+        # slip in without a check of its shape.
+        rules = [
+            (lambda n: n.endswith("_IMAGE"),
+             r"^[a-z0-9.\-/]+:[\w.\-]+@sha256:[0-9a-f]{64}$"),
+            (lambda n: n.endswith("_VERSION"), r"^\d+(\.\d+)+$"),
+            (lambda n: n.endswith("_SHA256"), r"^[0-9a-f]{64}$"),
+            (lambda n: n == "ANALYSIS_SOURCE_COMMIT", r"^[0-9a-f]{40}$"),
+            (lambda n: n == "ANALYSIS_SOURCE_REPO", r"^[\w.\-]+/[\w.\-]+$"),
+        ]
+        names = sorted(n for n in vars(_pins) if n.startswith("ANALYSIS_"))
+        self.assertGreaterEqual(len(names), 15)
+        for name in names:
+            with self.subTest(pin=name):
+                matching = [pattern for applies, pattern in rules if applies(name)]
+                self.assertEqual(len(matching), 1, f"{name} needs exactly one shape rule")
+                value = getattr(_pins, name)
+                self.assertIsInstance(value, str)
+                self.assertRegex(value, matching[0])
+
+    def test_each_analysis_image_tag_names_its_pinned_release(self):
+        p = _pins
+        for image, version in ((p.ANALYSIS_GOLANG_IMAGE, p.ANALYSIS_GOLANG_VERSION),
+                               (p.ANALYSIS_NODE_IMAGE, p.ANALYSIS_NODE_VERSION)):
+            with self.subTest(image=image):
+                tag = image.split("@", 1)[0].rsplit(":", 1)[1]
+                self.assertTrue(tag.startswith(version + "-"), (tag, version))
+        for image, version in ((p.ANALYSIS_DEBIAN_IMAGE, p.ANALYSIS_DEBIAN_VERSION),
+                               (p.ANALYSIS_BUILDPACK_DEPS_IMAGE, p.ANALYSIS_UBUNTU_VERSION),
+                               (p.ANALYSIS_ALPINE_IMAGE, p.ANALYSIS_ALPINE_VERSION)):
+            with self.subTest(image=image):
+                tag = image.split("@", 1)[0].rsplit(":", 1)[1]
+                self.assertTrue(version.startswith(tag + "."), (tag, version))
 
     def test_version_order_is_numeric_not_lexical(self):
         self.assertLess(_pins.version_tuple("2.9.0"), _pins.version_tuple("2.13.7"))
