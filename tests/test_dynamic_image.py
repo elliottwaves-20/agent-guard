@@ -6,6 +6,7 @@ Docker without any mocks or fakes. Gated by AGENT_GUARD_INTEGRATION=1
 (scripts/run_all_tests.py opens the gate).
 """
 from datetime import datetime, timedelta, timezone
+import hashlib
 import importlib
 import io
 import json
@@ -166,10 +167,14 @@ class SourceArchiveContractTests(unittest.TestCase):
     (SourceArchiveTests): GitHub's real commit ZIP matches the pinned sha256."""
 
     def test_real_archive_matches_the_pin_and_holds_the_build_sources(self):
+        url = (f"https://github.com/{_pins.ANALYSIS_SOURCE_REPO}/archive/"
+               f"{_pins.ANALYSIS_SOURCE_COMMIT}.zip")
+        data = _url_resolver.http_bytes(url)
+        self.assertEqual(hashlib.sha256(data).hexdigest(), _pins.ANALYSIS_SOURCE_ZIP_SHA256)
         with tempfile.TemporaryDirectory(prefix="agent-guard-rel38-") as d:
             root = dyn.fetch_rel38(Path(d))
             self.assertEqual(root.name, f"package-analysis-{_pins.ANALYSIS_SOURCE_COMMIT}")
-            for rel in ("cmd/analyze/Dockerfile", "tools/gvisor/runsc_compat.sh",
+            for rel in ("go.mod", "go.sum", "cmd/analyze/Dockerfile", "tools/gvisor/runsc_compat.sh",
                         "tools/network/iptables.rules", "sandboxes/dynamicanalysis/bowerrc",
                         "sandboxes/staticanalysis/staticanalyze.go"):
                 self.assertTrue((root / rel).is_file(), rel)

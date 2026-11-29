@@ -173,6 +173,11 @@ ANALYSIS_GVISOR_KEY_SHA256 = "757d2ebdf00cdc5661f88443e2bea848d3e2ded0780cbcd2d8
 # no OSV entry (checked 2026-11-29).
 ANALYSIS_AWSCLI_VERSION = "2.42.1"
 ANALYSIS_AWSCLI_SHA256 = "ff2631c32c5db291b099600f404bc493454ec66c125ff4604625da90480c1f47"
+# npm in both inner sandboxes: the npm bundled with Node and Alpine carries
+# packages with known vulnerabilities (Grype, 2026-11-29). npm 12 runs install
+# scripts only when allowed; after any change the sample sharp@0.32.6 must
+# still come out BLOCK (sandbox-dynamic.Dockerfile, dangerously-allow-all-scripts).
+ANALYSIS_NPM_VERSION = "12.2.3"
 
 # Lowest version each pinned tool may run with, and why. A version below its
 # floor ends the scan with NO VERDICT at run time (_dynamic, _skillspector,

@@ -4,7 +4,7 @@
 # commit 98cd1130815a3b5fb1cac44661ef93fa16da6962 (rel-38),
 # sandboxes/dynamicanalysis/Dockerfile. Changed by agent-guard: versions with
 # known vulnerabilities raised (OSV and Grype, 2026-11-29): new base digest,
-# Composer 2.5.8 -> 2.11.3, bun 1.3.14 -> 1.4.5, npm 12.2.3, Go from the pinned
+# Composer 2.5.8 -> 2.11.3, bun 1.3.14 -> 1.4.5, pinned npm (NPM_VERSION), Go from the pinned
 # golang image instead of Ubuntu's golang-1.22, erb 6.0.7, pypi-packages.txt from
 # this directory; AWS CLI pinned by version and sha256 instead of the unchecked
 # latest archive; npm 12 told to run install scripts (the analysis watches them).
@@ -28,6 +28,8 @@ FROM ${GOLANG_IMAGE} AS golang
 FROM ${BUILDPACK_DEPS_IMAGE} AS image
 ARG AWSCLI_VERSION
 ARG AWSCLI_SHA256
+ARG NPM_VERSION
+ARG GOLANG_IMAGE
 
 # All intermediate files during first-stage build are stored under /setup
 # This directory is removed before second-stage build (i.e. copying runtime files to an empty image)
@@ -119,9 +121,9 @@ WORKDIR /setup/node
 RUN apt-get update && apt-get install -y --no-install-recommends \
 	nodejs
 # The npm of the Node package bundles packages with known vulnerabilities
-# (Grype, 2026-11-29: brace-expansion, undici); npm 12.2.3 has no provenance and
-# was scanned with agent-guard.
-RUN npm install -g npm@12.2.3 && npm --version | grep -Fqx 12.2.3
+# (Grype, 2026-11-29: brace-expansion, undici); the pinned npm (NPM_VERSION) has
+# no provenance and was scanned with agent-guard.
+RUN npm install -g "npm@${NPM_VERSION}" && npm --version | grep -Fqx "${NPM_VERSION}"
 # npm 12 runs install scripts only when allowed (allowScripts); the analysis has
 # to watch them. Without this line the counter-sample sharp@0.32.6 came out OK
 # instead of BLOCK.
@@ -131,10 +133,11 @@ RUN npm install -g bun@1.4.5
 COPY bowerrc /app/.bowerrc
 
 # Go: Ubuntu's golang-1.22 (Go 1.22.2) has known vulnerabilities; use the Go of
-# the pinned golang image instead.
+# the pinned golang image instead (its tag golang:<version>-... names the version).
 COPY --from=golang /usr/local/go /usr/local/go
 RUN ln -s /usr/local/go/bin/go /usr/local/bin/go && ln -s /usr/local/go/bin/gofmt /usr/local/bin/gofmt && \
-    go version | grep -Fq "go1.27.4"
+    go_version="${GOLANG_IMAGE#golang:}" && go_version="${go_version%%-*}" && \
+    go version | grep -Fq "go version go${go_version} "
 
 
 #
@@ -164,8 +167,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # ruby-dev: headers for the native extension of erb 6.
 # Ruby 3.2 ships erb 4.0.2 as a default gem (GHSA-q339-8rmv-2mhv); erb 6.0.7
 # (rubygems.org 2026-08-04, OSV 0) overrides it, `require "erb"` loads the newest.
-RUN gem install erb -v 6.0.7 --no-document && \
-    ruby -e 'require "erb"; exit(ERB.version == "6.0.7" ? 0 : 1)'
+RUN erb_version=6.0.7 && gem install erb -v "$erb_version" --no-document && \
+    ruby -e 'require "erb"; exit(ERB.version == ARGV[0] ? 0 : 1)' "$erb_version"
 
 #
 # Rust setup

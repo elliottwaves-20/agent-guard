@@ -297,6 +297,7 @@ def build_args() -> dict:
         "GVISOR_KEY_SHA256": _pins.ANALYSIS_GVISOR_KEY_SHA256,
         "AWSCLI_VERSION": _pins.ANALYSIS_AWSCLI_VERSION,
         "AWSCLI_SHA256": _pins.ANALYSIS_AWSCLI_SHA256,
+        "NPM_VERSION": _pins.ANALYSIS_NPM_VERSION,
     }
 
 

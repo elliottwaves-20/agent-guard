@@ -700,6 +700,16 @@ class SourceArchiveTests(unittest.TestCase):
         self.assertEqual(url, f"https://github.com/{_pins.ANALYSIS_SOURCE_REPO}/archive/"
                               f"{_pins.ANALYSIS_SOURCE_COMMIT}.zip")
 
+    def test_checksum_is_checked_before_the_archive_is_read(self):
+        # An entry that escapes the target makes extraction fail; with a wrong
+        # checksum the error must still be the checksum, so nothing was read.
+        data = _zip_bytes(dict(self.ARCHIVE, **{"../escape": "x"}))
+        with tempfile.TemporaryDirectory() as d, \
+                patch.object(dyn._url_resolver, "http_bytes", return_value=data):
+            with self.assertRaisesRegex(RuntimeError, "has sha256"):
+                dyn.fetch_rel38(Path(d) / "src")
+            self.assertFalse((Path(d) / "escape").exists())
+
     def test_matching_checksum_extracts_the_tree(self):
         data = _zip_bytes(self.ARCHIVE)
         with tempfile.TemporaryDirectory() as d, \
@@ -708,13 +718,17 @@ class SourceArchiveTests(unittest.TestCase):
             root = dyn.fetch_rel38(Path(d))
             self.assertEqual(root.name, "package-analysis-x")
             self.assertEqual((root / "cmd/analyze/Dockerfile").read_text(), "FROM x\n")
+            self.assertEqual((root / "go.mod").read_text(), "module x\n")
 
     def test_download_error_is_a_runtime_error(self):
-        err = dyn._url_resolver.FetchError("could not fetch: boom")
-        with tempfile.TemporaryDirectory() as d, \
-                patch.object(dyn._url_resolver, "http_bytes", side_effect=err):
-            with self.assertRaisesRegex(RuntimeError, "boom"):
-                dyn.fetch_rel38(Path(d))
+        # r.read() in http_bytes can raise a bare OSError (connection reset);
+        # FetchError is already a RuntimeError and alone would prove nothing.
+        for err in (ConnectionResetError("boom"), dyn._url_resolver.FetchError("boom")):
+            with tempfile.TemporaryDirectory() as d, \
+                    patch.object(dyn._url_resolver, "http_bytes", side_effect=err):
+                with self.assertRaisesRegex(RuntimeError, "download failed.*boom") as cm:
+                    dyn.fetch_rel38(Path(d))
+                self.assertIs(type(cm.exception), RuntimeError, type(err).__name__)
 
 
 class AnalysisImageTagTests(unittest.TestCase):
@@ -724,12 +738,17 @@ class AnalysisImageTagTests(unittest.TestCase):
 
     def test_every_build_arg_comes_from_the_pins_and_no_file_pins_itself(self):
         declared = set()
+        args = dyn.build_args()
         for name in self.FILES:
             text = (dyn.IMAGE_DIR / name).read_text(encoding="utf-8")
             self.assertNotIn("@sha256:", text, name)
-            declared |= set(re.findall(r"^ARG ([A-Z0-9_]+)\s*$", text, re.M))
-            self.assertEqual(re.findall(r"^ARG [A-Z0-9_]+=", text, re.M), [], f"{name}: ARG default")
-        args = dyn.build_args()
+            # Dockerfile instructions are case-insensitive; every ARG line must
+            # be a bare name (no default) that build_args supplies.
+            lines = re.findall(r"^\s*ARG\s+(.*?)\s*$", text, re.M | re.I)
+            for line in lines:
+                self.assertRegex(line, r"^[A-Z0-9_]+$", f"{name}: ARG {line}")
+                self.assertIn(line, args, f"{name}: ARG {line} has no pin")
+            declared |= set(lines)
         self.assertEqual(declared, set(args))
         for key, value in args.items():
             self.assertTrue(value, f"pin for {key} is empty")
@@ -746,19 +765,23 @@ class AnalysisImageTagTests(unittest.TestCase):
             self.assertEqual(before, dyn.analysis_image(copy))
             self.assertEqual(before, dyn.analysis_image())
             self.assertTrue(before.startswith(f"{dyn.DOCKER_IMAGE}:"), before)
-            for name in (*self.FILES, "pypi-packages.txt", "gvisor.key"):
-                path = copy / name
+            files = sorted(p for p in copy.rglob("*") if p.is_file())
+            self.assertTrue({"LICENSE.package-analysis", ".gitattributes", "gvisor.key"}
+                            <= {p.name for p in files})
+            for path in files:
                 original = path.read_bytes()
                 path.write_bytes(original + b"\n")
-                self.assertNotEqual(dyn.analysis_image(copy), before, name)
+                self.assertNotEqual(dyn.analysis_image(copy), before, path.name)
                 path.write_bytes(original)
-            (copy / "new-file").write_text("x")
-            self.assertNotEqual(dyn.analysis_image(copy), before, "new file")
+            (copy / "sub").mkdir()
+            (copy / "sub" / "new-file").write_text("x")
+            self.assertNotEqual(dyn.analysis_image(copy), before, "new file in a subdirectory")
 
     def test_tag_changes_with_the_source_and_every_pin(self):
         before = dyn.analysis_image()
-        for pin in ("ANALYSIS_SOURCE_COMMIT", "ANALYSIS_SOURCE_ZIP_SHA256",
-                    "ANALYSIS_GOLANG_IMAGE", "ANALYSIS_AWSCLI_SHA256", "DYNAMIC_GVISOR_VERSION"):
+        pins = [n for n in vars(_pins) if n.startswith("ANALYSIS_")] + ["DYNAMIC_GVISOR_VERSION"]
+        self.assertGreaterEqual(len(pins), 12)
+        for pin in pins:
             with patch.object(_pins, pin, "changed"):
                 self.assertNotEqual(dyn.analysis_image(), before, pin)
         self.assertEqual(dyn.analysis_image(), before)
