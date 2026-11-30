@@ -13,6 +13,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -286,13 +287,31 @@ class AnalysisImageBuildTests(unittest.TestCase):
         for name, image_id in state.items():
             self.assertIn(f"sha256:{image_id}", listed, name)
 
+    def _volume_ids(self):
+        listed = self._outer("podman", "images", "-a", "--no-trunc", "--format", "{{.ID}}",
+                             volume=True).split()
+        return {i.removeprefix("sha256:") for i in listed}
+
+    def _assert_rebuilt_state(self, *forbidden):
+        """After a reload the build may be new (a cold BuildKit cache gives
+        other IDs), so the state is not compared with the old one. It must
+        name exactly SANDBOX_BUILDS with valid podman IDs, none of `forbidden`,
+        and the volume must hold exactly these IDs. Returns the state."""
+        state = json.loads(dyn.state_path(self.tag).read_text(encoding="utf-8"))
+        self.assertEqual(sorted(state), sorted(dyn.SANDBOX_BUILDS))
+        for name, image_id in state.items():
+            self.assertRegex(image_id, re.compile(r"\A[0-9a-f]{64}\Z"), name)
+            self.assertNotIn(image_id, forbidden, name)
+        self.assertEqual(self._volume_ids(), set(state.values()))
+        return state
+
     def test_a_recorded_id_missing_from_the_volume_is_loaded_again(self):
         path = dyn.state_path(self.tag)
         real = json.loads(path.read_text(encoding="utf-8"))
         path.write_text(json.dumps(dict(real, **{"static-analysis": "0" * 64})),
                         encoding="utf-8")
         self.assertEqual(dyn.build_analysis_image(), self.tag)
-        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), real)
+        self._assert_rebuilt_state("0" * 64)
 
     def _plant_leftovers(self):
         """Leftovers of an older version, all with an image ID of their own: a
@@ -340,7 +359,8 @@ class AnalysisImageBuildTests(unittest.TestCase):
         path.unlink()
 
         self.assertEqual(dyn.build_analysis_image(), self.tag)
-        self._assert_only_the_current_version(real, extra, old_state)
+        new = self._assert_rebuilt_state(extra)
+        self._assert_only_the_current_version(new, extra, old_state)
 
     def test_a_cache_hit_still_removes_leftovers_of_an_interrupted_run(self):
         # State and volume are current (cache hit); an earlier run stopped
