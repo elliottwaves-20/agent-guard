@@ -581,7 +581,7 @@ def _volume_cleanup_script(keep: dict) -> str:
     if not ids or not all(_PODMAN_ID.fullmatch(i) for i in ids):
         raise ValueError("only podman IDs may reach the cleanup script")
     # A marker file per ID skips the repeats of an image with several tags.
-    return ("rc=0; list=$(podman images -a -q --no-trunc) || exit 1; seen=$(mktemp -d); "
+    return ("rc=0; list=$(podman images -a -q --no-trunc) || exit 1; seen=$(mktemp -d) || exit 1; "
             "for i in $list; do i=${i#sha256:}; "
             "[ -e $seen/$i ] && continue; : > $seen/$i; "
             f"case $i in {'|'.join(ids)}) continue ;; esac; "

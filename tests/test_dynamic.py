@@ -1156,6 +1156,30 @@ class CleanupTests(_StateDir, unittest.TestCase):
             self.assertFalse([line for line in rmis if image_id in line], image_id)
         self.assertFalse([line for line in lines if "prune" in line], lines)
 
+    def test_the_volume_script_stops_when_mktemp_fails(self):
+        # Without a marker folder the script must not write markers below the root.
+        # The stub prints a writable folder and still exits 1: only the exit
+        # code may decide (as root in the image the root folder is writable,
+        # so a missing folder alone would not stop the loop).
+        calls, _ = self._cleanup()
+        script = next(a for a in calls if a[:2] == ["docker", "run"])[-1]
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "log"
+            marks = Path(d) / "marks"
+            marks.mkdir()
+            sh = shutil.which("sh")
+            if sh is None:
+                self.skipTest("needs sh")
+            stubs = (f'podman() {{ echo "$*" >> "{log.as_posix()}"; echo sha256:{"d" * 64}; }}; '
+                     f'mktemp() {{ echo "mktemp $*" >> "{log.as_posix()}"; '
+                     f'echo "{marks.as_posix()}"; return 1; }}; ')
+            proc = subprocess.run([sh, "-c", stubs + script],
+                                  capture_output=True, text=True, timeout=60)
+            lines = log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("mktemp -d", lines)
+        self.assertFalse([line for line in lines if line.startswith("rmi")], lines)
+
     def test_inner_copies_stay_when_asked_for_the_release_scan(self):
         with patch.dict(os.environ, {"AGENT_GUARD_KEEP_INNER_IMAGES": "1"}):
             calls, _ = self._cleanup()
