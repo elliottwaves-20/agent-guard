@@ -1,10 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.6.3 - 2026-11-30
 
 ### Security
 
-- Dynamic analysis image (#30, in progress): built locally from the pinned
+- Dynamic analysis image (#30): built locally from the pinned
   package-analysis rel-38 source on Debian 13 (podman 5.4.2, netavark, crun).
   The Go modules are checked in (`scripts/dynamic_image/go.mod`, `go.sum`) and
   built with `-mod=readonly`. The dynamic sandbox keeps only what the npm and
@@ -15,7 +15,7 @@
   images carry the Debian, Ubuntu, Alpine and Node.js releases named in the
   pins. Sizes: analysis image 740 MB, dynamic sandbox 3.19 GB, static sandbox
   284 MB (before: 944 MB, 4.63 GB, 381 MB).
-- Dynamic analysis storage (#30, in progress): one analysis at a time holds a
+- Dynamic analysis storage (#30): one analysis at a time holds a
   lock on the cache volume and the state files, from the image build to the
   end of the analysis container; a second one waits up to
   `AGENT_GUARD_DYNAMIC_TIMEOUT` and then gives no verdict. After every build
@@ -26,7 +26,7 @@
   reported and never changes the verdict. The state directory falls back to
   `XDG_STATE_HOME`, then `~/.local/state`, when `LOCALAPPDATA` is empty or
   relative.
-- Dynamic analysis sandbox (#30, in progress): the inner sandbox images are
+- Dynamic analysis sandbox (#30): the inner sandbox images are
   taken by the podman IDs recorded at load time, no longer pulled from gcr.io;
   a missing or different ID stops before `analyze`. The sandbox network is an
   unmanaged netavark network on a bridge set up before `analyze`, with one
