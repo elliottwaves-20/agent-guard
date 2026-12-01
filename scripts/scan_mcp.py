@@ -555,7 +555,8 @@ def utc_now() -> datetime:
 # The one form npm and PyPI serve: date, T, time, optional fraction, Z or +HH:MM.
 # fromisoformat alone also takes week dates, basic form and second offsets.
 _REGISTRY_TIME_RE = re.compile(
-    r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)", re.ASCII)
+    r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)",
+    re.ASCII)  # offset ranges checked here: fromisoformat would normalize +00:99
 
 
 def _registry_time(value) -> datetime:
