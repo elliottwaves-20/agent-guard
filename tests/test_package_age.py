@@ -122,6 +122,18 @@ class RegistryTimes(unittest.TestCase):
         self.assertEqual(first.utcoffset(), timedelta(0))
         self.assertEqual(latest, first)
 
+    def test_only_the_registry_timestamp_form_is_accepted(self):
+        for good in ("2026-11-02T12:00:00Z", "2026-11-02T12:00:00.123Z",
+                     "2026-11-02T12:00:00.123456Z", "2026-11-02T14:00:00+02:00"):
+            with self.subTest(good=good):
+                self.assertEqual(scan_mcp.npm_published(npm_doc(good))[0].year, 2026)
+        for odd in ("20200101T000000Z", "2020-W01-1T00:00Z", "2020-01-01 00:00:00Z",
+                    "2020-01-01T00:00:00+00:00:00.5", "2020-01-01T00Z",
+                    "2020-01-01T00:00:00+05", "2020-01-01T00:00:00+0000",
+                    "2020-01-01T00:00:00.1234567Z", " 2020-01-01T00:00:00Z"):
+            with self.subTest(odd=odd), self.assertRaises(ValueError):
+                scan_mcp.npm_published(npm_doc(odd))
+
     def test_npm_without_a_readable_created_raises(self):
         for created in (None, "", "yesterday", "2026-11-02T12:00:00", 1700000000):
             with self.subTest(created=created), self.assertRaises(ValueError):

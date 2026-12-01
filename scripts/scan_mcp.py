@@ -552,12 +552,19 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+# The one form npm and PyPI serve: date, T, time, optional fraction, Z or +HH:MM.
+# fromisoformat alone also takes week dates, basic form and second offsets.
+_REGISTRY_TIME_RE = re.compile(
+    r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)", re.ASCII)
+
+
 def _registry_time(value) -> datetime:
-    """An ISO 8601 registry timestamp in UTC; ValueError without a time zone."""
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"not a timestamp: {value!r}")
-    text = value.strip()
-    if text[-1] in "Zz":
+    """An ISO 8601 registry timestamp in UTC; ValueError for any other form,
+    including one without a time zone."""
+    if not isinstance(value, str) or not _REGISTRY_TIME_RE.fullmatch(value):
+        raise ValueError(f"not a registry timestamp with a time zone: {value!r}")
+    text = value
+    if text[-1] == "Z":
         text = text[:-1] + "+00:00"
     try:
         parsed = datetime.fromisoformat(text)
