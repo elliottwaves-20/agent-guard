@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- Package age (#48): `scan_mcp.py npm|pypi` and the npm/PyPI path of
+  `scan_url.py` block a package first published less than 30 days ago (npm
+  `time.created`, PyPI the earliest `upload_time_iso_8601` over all releases)
+  with a BLOCK receipt that `--accept "<reason>"` can accept; the message
+  names the age and the date from which a re-scan passes. The static and
+  dynamic stages still run in full. An unreadable age (missing, without time
+  zone, broken or in the future) is no verdict without a receipt; a BLOCK from
+  the other stages still shows. `--no-dynamic` and `AGENT_GUARD_STATIC_ONLY=1`
+  do not skip it.
+
 ## 0.6.3 - 2026-11-30
 
 ### Security

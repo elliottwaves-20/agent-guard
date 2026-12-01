@@ -242,7 +242,7 @@ class RealScanReceipts(unittest.TestCase):
         """Real scan_resolved -> fetch_npm -> run_mcp_static -> run_dynamic_stage
         -> record_receipt -> offer_locked_mcp_install; only network (and Docker
         presence when simulating missing Docker) is replaced."""
-        meta_json = {"versions": {"1.2.3": {"dist": {
+        meta_json = {"time": {"created": "2020-01-01T00:00:00.000Z"}, "versions": {"1.2.3": {"dist": {
             "tarball": "https://registry.npmjs.org/@s/x/-/x-1.2.3.tgz",
             "integrity": sri(data),
         }}}}
@@ -297,7 +297,7 @@ class RealScanReceipts(unittest.TestCase):
         that refusal, not with the SAFE scan exit."""
         data = tarball()
         package, version = "@s/x~y", "1.2.3"
-        meta_json = {"versions": {version: {"dist": {
+        meta_json = {"time": {"created": "2020-01-01T00:00:00.000Z"}, "versions": {version: {"dist": {
             "tarball": "https://registry.npmjs.org/@s/x~y/-/x~y-1.2.3.tgz",
             "integrity": sri(data),
         }}}}
@@ -343,7 +343,7 @@ class RealScanReceipts(unittest.TestCase):
         data = wheel()
         version = "1.0+local"
         pypi_meta = {"info": {"version": version}, "releases": {version: [{
-            "packagetype": "bdist_wheel",
+            "packagetype": "bdist_wheel", "upload_time_iso_8601": "2020-01-01T00:00:00.000000Z",
             "url": "https://files.example/x-1.0+local-py3-none-any.whl",
             "filename": "x-1.0+local-py3-none-any.whl",
             "digests": {"sha256": hashlib.sha256(data).hexdigest()},
@@ -400,7 +400,7 @@ class RealScanReceipts(unittest.TestCase):
     def test_pypi_stage_without_verdict_writes_no_receipt(self):
         bad_wheel = wheel(content=MALICIOUS_PY)
         pypi_meta = {"info": {"version": "1.0"}, "releases": {"1.0": [{
-            "packagetype": "bdist_wheel",
+            "packagetype": "bdist_wheel", "upload_time_iso_8601": "2020-01-01T00:00:00.000000Z",
             "url": "https://files.example/x-1.0-py3-none-any.whl",
             "filename": "x-1.0-py3-none-any.whl",
             "digests": {"sha256": hashlib.sha256(bad_wheel).hexdigest()},
@@ -424,7 +424,7 @@ class RealScanReceipts(unittest.TestCase):
 
     def test_broken_mcp_settings_keep_the_scan_result(self):
         safe_data = tarball()
-        meta_json = {"versions": {"1.2.3": {"dist": {
+        meta_json = {"time": {"created": "2020-01-01T00:00:00.000Z"}, "versions": {"1.2.3": {"dist": {
             "tarball": "https://registry.npmjs.org/@s/x/-/x-1.2.3.tgz",
             "integrity": sri(safe_data),
         }}}}
@@ -558,7 +558,7 @@ class RealScanReceipts(unittest.TestCase):
 class Fetch(unittest.TestCase):
     def test_receipt_carries_tarball_integrity_and_sha256(self):
         data = tarball()
-        meta_json = {"versions": {"1.2.3": {"dist": {
+        meta_json = {"time": {"created": "2020-01-01T00:00:00.000Z"}, "versions": {"1.2.3": {"dist": {
             "tarball": "https://registry.npmjs.org/x/-/x-1.2.3.tgz", "integrity": sri(data)}}}}
         meta = {}
         with tempfile.TemporaryDirectory() as dest, \
@@ -571,7 +571,7 @@ class Fetch(unittest.TestCase):
 
     def test_tarball_that_does_not_match_its_integrity_is_refused(self):
         data = tarball()
-        meta_json = {"versions": {"1.2.3": {"dist": {
+        meta_json = {"time": {"created": "2020-01-01T00:00:00.000Z"}, "versions": {"1.2.3": {"dist": {
             "tarball": "https://registry.npmjs.org/x/-/x-1.2.3.tgz", "integrity": sri(b"other")}}}}
         with tempfile.TemporaryDirectory() as dest, \
                 patch.object(scan_mcp, "http_json", lambda url: meta_json), \

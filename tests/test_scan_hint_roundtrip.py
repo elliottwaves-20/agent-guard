@@ -97,14 +97,24 @@ class FakeNet:
         if url.startswith("https://registry.npmjs.org/"):
             name = url.removeprefix("https://registry.npmjs.org/")
             integrity = "sha512-" + base64.b64encode(hashlib.sha512(self.npm).digest()).decode()
-            return {"dist-tags": {"latest": "9.9.9"}, "versions": {"1.2.3": {"dist": {
-                "tarball": f"https://registry.npmjs.org/{name}/-/x-1.2.3.tgz",
-                "integrity": integrity}}}}
+            return {"dist-tags": {"latest": "9.9.9"},
+                    "time": {"created": "2024-03-05T10:11:12.345Z",
+                             "1.2.3": "2026-08-18T09:00:00.000Z"},
+                    "versions": {"1.2.3": {"dist": {
+                        "tarball": f"https://registry.npmjs.org/{name}/-/x-1.2.3.tgz",
+                        "integrity": integrity}}}}
         if url.startswith("https://pypi.org/pypi/"):
-            return {"info": {"version": "9.9.9"}, "releases": {"2026.8.18": [{
-                "packagetype": "bdist_wheel", "url": "https://files.example/demo.whl",
-                "filename": "My_Server-2026.8.18-py3-none-any.whl",
-                "digests": {"sha256": hashlib.sha256(self.wheel).hexdigest()}}]}}
+            return {"info": {"version": "9.9.9"}, "releases": {
+                "0.1.0": [],  # every file of this release was deleted
+                "2024.3.5": [{"packagetype": "sdist", "url": "https://files.example/old.tar.gz",
+                              "filename": "my_server-2024.3.5.tar.gz",
+                              "upload_time_iso_8601": "2024-03-05T10:11:12.345678Z",
+                              "digests": {"sha256": "0" * 64}}],
+                "2026.8.18": [{
+                    "packagetype": "bdist_wheel", "url": "https://files.example/demo.whl",
+                    "filename": "My_Server-2026.8.18-py3-none-any.whl",
+                    "upload_time_iso_8601": "2026-08-18T09:00:00.123456Z",
+                    "digests": {"sha256": hashlib.sha256(self.wheel).hexdigest()}}]}}
         raise AssertionError(f"unexpected JSON fetch {url}")
 
     def bytes(self, url):
@@ -212,6 +222,10 @@ class NetworkShapeContract(unittest.TestCase):
         self.assertTrue(dist["tarball"].endswith(".tgz"))
         self.assertTrue(dist["integrity"].startswith("sha512-"))
         self.assertIn("latest", doc["dist-tags"])
+        # The age stage reads time.created, an ISO 8601 UTC timestamp.
+        self.assertRegex(doc["time"]["created"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$")
+        first, _ = scan_mcp.npm_published(doc)
+        self.assertLess(first.year, 2026)
 
     def test_pypi_release_files(self):
         info = resolver.http_json("https://pypi.org/pypi/mcp-server-time/json")
@@ -221,6 +235,13 @@ class NetworkShapeContract(unittest.TestCase):
         self.assertEqual(len(wheel), 1)
         self.assertRegex(wheel[0]["digests"]["sha256"], r"^[0-9a-f]{64}$")
         self.assertTrue(wheel[0]["url"].startswith("https://"))
+        # The age stage reads upload_time_iso_8601 of every file of every release.
+        for version, rel_files in info["releases"].items():
+            for f in rel_files:
+                self.assertRegex(f["upload_time_iso_8601"],
+                                 r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$", version)
+        first, _ = scan_mcp.pypi_published(info)
+        self.assertLess(first.year, 2026)
 
     def test_github_archive_is_a_zip_with_one_top_folder(self):
         data = resolver.http_bytes("https://github.com/modelcontextprotocol/servers/archive/"

@@ -346,6 +346,15 @@ python "$SKILL_DIR/scripts/scan_mcp.py" local <path>         # local source
 python "$SKILL_DIR/scripts/scan_mcp.py" remote <url>         # hosted remote MCP
 ```
 
+**Package age (always for `pypi` / `npm`, also in `scan_url.py`):** a
+package first published less than 30 days ago (npm `time.created`, PyPI the
+earliest upload over all releases) is a BLOCK with a BLOCK receipt; the
+message names the age and the date to re-scan, and `mcp-npm|mcp-pypi
+--accept "<reason>"` can accept it. Static and dynamic stages still run in
+full. An unreadable age (missing, no time zone, broken, in the future) is NO
+VERDICT without a receipt. No exceptions, no option; `--no-dynamic` and
+`AGENT_GUARD_STATIC_ONLY=1` keep it; Git sources and skills have none.
+
 **Stage 1b (default for `pypi` / `npm`, needs Docker):** the package is
 installed and imported inside OpenSSF package-analysis (gVisor) and its
 behaviour is judged: credential-store reads, writes outside the package areas,

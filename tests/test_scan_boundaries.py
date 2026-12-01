@@ -3,6 +3,7 @@ import copy
 import contextlib
 import io
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 import subprocess
 import sys
@@ -482,7 +483,12 @@ class ScanBoundaryTests(unittest.TestCase):
         for ecosystem, spec, pinned in [('pypi', 'demo', 'demo==1.2.3'),
                                         ('npm', '@example/demo', '@example/demo@1.2.3')]:
             source = resolver.ResolvedSource(kind=ecosystem, install_hint=spec)
-            with patch.object(scan_url, 'fetch_' + ecosystem, return_value=pinned), \
+
+            def fetch(hint, dest, meta=None, _pinned=pinned, **kw):
+                first = datetime(2020, 1, 1, tzinfo=timezone.utc)  # passes the age stage
+                meta.update(first_published=first, latest_published=first)
+                return _pinned
+            with patch.object(scan_url, 'fetch_' + ecosystem, side_effect=fetch), \
                  patch.object(scan_url, 'run_mcp_static', return_value=0), \
                  patch.object(scan_url._dynamic, 'run', return_value=0) as dynamic, \
                  patch.object(scan_url, 'offer_locked_mcp_install', return_value=0) as offer:

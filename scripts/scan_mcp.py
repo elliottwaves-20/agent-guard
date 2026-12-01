@@ -64,6 +64,7 @@ import tempfile
 import urllib.request
 import zipfile
 import uuid
+from datetime import datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 
 import _exe
@@ -535,6 +536,103 @@ def _record(meta: dict | None, data: bytes, filename: str, integrity: str = "") 
                      "integrity": integrity, "filename": filename})
 
 
+# -- package age (#48, Task 10a) -----------------------------------------------
+#
+# A package (not the version) first published less than PACKAGE_MIN_AGE_DAYS ago
+# is a BLOCK: most malicious MCP packages that outlived the malware feeds were
+# younger than 30 days when they struck. A constant, not a user option: a
+# setting would loosen the rule without adding context. An unreadable age is
+# NO VERDICT. The fetchers only record the age (or why it is unreadable) in
+# `meta`; they never stop on it, so the static scan still runs.
+
+PACKAGE_MIN_AGE_DAYS = 30
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _registry_time(value) -> datetime:
+    """An ISO 8601 registry timestamp in UTC; ValueError without a time zone."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"not a timestamp: {value!r}")
+    text = value.strip()
+    if text[-1] in "Zz":
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        raise ValueError(f"not a timestamp: {value!r}") from None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(f"timestamp without a time zone: {value!r}")
+    return parsed.astimezone(timezone.utc)
+
+
+def npm_published(doc) -> tuple[datetime, datetime]:
+    """(first, latest) publication of an npm package: the packument time.created."""
+    times = doc.get("time") if isinstance(doc, dict) else None
+    if not isinstance(times, dict) or "created" not in times:
+        raise ValueError("the npm registry document has no time.created")
+    created = _registry_time(times["created"])
+    return created, created
+
+
+def pypi_published(info) -> tuple[datetime, datetime]:
+    """(earliest, latest) upload time over every file of every release.
+
+    A release whose files were all deleted lists [] and is skipped; deletions
+    can only hide earlier uploads, so the measured age is never too high."""
+    releases = info.get("releases") if isinstance(info, dict) else None
+    if not isinstance(releases, dict):
+        raise ValueError("the PyPI document has no releases")
+    stamps = []
+    for version, files in releases.items():
+        if not isinstance(files, list):
+            raise ValueError(f"PyPI release {version!r} has no file list")
+        for f in files:
+            if not isinstance(f, dict) or "upload_time_iso_8601" not in f:
+                raise ValueError(f"a file of PyPI release {version!r} has no upload_time_iso_8601")
+            stamps.append(_registry_time(f["upload_time_iso_8601"]))
+    if not stamps:
+        raise ValueError("PyPI lists no upload date for any release file")
+    return min(stamps), max(stamps)
+
+
+def _record_age(meta: dict | None, read, doc) -> None:
+    if meta is None:
+        return
+    try:
+        meta["first_published"], meta["latest_published"] = read(doc)
+    except Exception as exc:  # any surprise in the document is an unreadable age
+        meta["age_error"] = str(exc) or type(exc).__name__
+
+
+def package_age_verdict(meta: dict, now: datetime | None = None) -> int:
+    """0 = at least PACKAGE_MIN_AGE_DAYS old, 1 = younger (BLOCK), 2 = unreadable."""
+    now = now or utc_now()
+    print("\n-- Package age (first publication on the registry) --")
+    first, latest = meta.get("first_published"), meta.get("latest_published")
+    if meta.get("age_error") or first is None or latest is None:
+        reason = meta.get("age_error") or "no publication date recorded"
+        print(f"[BLOCK] NO VERDICT -- the package age is unreadable: {reason}")
+        return 2
+    if latest > now:
+        print(f"[BLOCK] NO VERDICT -- the registry lists a publication in the future "
+              f"({latest:%Y-%m-%d %H:%M} UTC); check the system clock.")
+        return 2
+    days = (now - first).days
+    if now - first < timedelta(days=PACKAGE_MIN_AGE_DAYS):
+        ready = first + timedelta(days=PACKAGE_MIN_AGE_DAYS)
+        day = ready.date() if ready.time() == dtime(0) else ready.date() + timedelta(days=1)
+        print(f"[BLOCK] package first published {days} days ago ({first:%Y-%m-%d} UTC); "
+              f"packages younger than {PACKAGE_MIN_AGE_DAYS} days are blocked: "
+              f"re-scan on or after {day:%Y-%m-%d}, or install anyway with --accept "
+              "and a reason.")
+        return 1
+    print(f"  first published {first:%Y-%m-%d} UTC, {days} days ago: OK")
+    return 0
+
+
 def fetch_pypi(spec: str, dest: Path, meta: dict | None = None, wheel: bool = False) -> str:
     """Download and unpack one PyPI release file without running it.
 
@@ -543,6 +641,7 @@ def fetch_pypi(spec: str, dest: Path, meta: dict | None = None, wheel: bool = Fa
     Otherwise the sdist is scanned, as before."""
     name, _, version = spec.partition("==")
     info = http_json(f"https://pypi.org/pypi/{name}/json")
+    _record_age(meta, pypi_published, info)
     version = version or info["info"]["version"]
     files = info.get("releases", {}).get(version)
     if not files:
@@ -583,6 +682,7 @@ def fetch_npm(spec: str, dest: Path, meta: dict | None = None) -> str:
     else:
         name, _, version = spec.partition("@")
     doc = http_json(f"https://registry.npmjs.org/{name}")
+    _record_age(meta, npm_published, doc)
     version = version or doc.get("dist-tags", {}).get("latest")
     version = doc.get("dist-tags", {}).get(version, version)
     ver = doc.get("versions", {}).get(version)
@@ -1262,11 +1362,13 @@ def main():
 
     if args.mode in ("pypi", "npm"):
         command = launch_command or args.command
+        meta: dict = {}
         with tempfile.TemporaryDirectory() as d:
             dest = Path(d)
             print(f"-- Stage 1: source scan of {args.package} (no execution) --")
-            (fetch_pypi if args.mode == "pypi" else fetch_npm)(args.package, dest)
+            (fetch_pypi if args.mode == "pypi" else fetch_npm)(args.package, dest, meta=meta)
             rc = run_skillspector(dest)
+        rc = combine_verdicts(rc, package_age_verdict(meta))
         if args.no_dynamic:
             rc = combine_verdicts(rc, skipped_dynamic_verdict())
         else:

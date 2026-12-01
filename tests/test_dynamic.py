@@ -33,6 +33,18 @@ HONEY = "PLANTED-HONEY-VALUE-0123456789"
 ENV = ["TERM=xterm", f"AWS_SECRET_ACCESS_KEY={HONEY}", "HOME=/root", "container=podman"]
 
 
+def old_package_fetch(pinned=None):
+    """A fetcher stand-in for a package first published years ago (age stage passes)."""
+    from datetime import datetime, timezone
+
+    def fetch(spec, dest, meta=None, **kw):
+        if meta is not None:
+            first = datetime(2020, 1, 1, tzinfo=timezone.utc)
+            meta.update(first_published=first, latest_published=first)
+        return pinned or spec
+    return fetch
+
+
 def cmd(*argv):
     return {"Command": list(argv), "Environment": ENV}
 
@@ -793,7 +805,7 @@ class WiringTests(unittest.TestCase):
 
     def test_scan_mcp_stage_one_includes_the_dynamic_stage(self):
         sm = importlib.import_module("scan_mcp")
-        with patch.object(sm, "fetch_pypi"), \
+        with patch.object(sm, "fetch_pypi", side_effect=old_package_fetch()), \
              patch.object(sm, "run_skillspector", return_value=0), \
              patch.object(sm._dynamic, "run", return_value=1) as run:
             code = self.main(sm, ["scan_mcp.py", "pypi", "mcp-server-time"])
@@ -802,7 +814,7 @@ class WiringTests(unittest.TestCase):
 
     def test_scan_mcp_no_dynamic_is_no_verdict(self):
         sm = importlib.import_module("scan_mcp")
-        with self.env(False), patch.object(sm, "fetch_npm"), \
+        with self.env(False), patch.object(sm, "fetch_npm", side_effect=old_package_fetch()), \
              patch.object(sm, "run_skillspector", return_value=0), \
              patch.object(sm._dynamic, "run") as run:
             self.assertEqual(self.main(sm, ["scan_mcp.py", "npm", "x", "--no-dynamic"]), 2)
@@ -810,7 +822,7 @@ class WiringTests(unittest.TestCase):
 
     def test_scan_mcp_no_dynamic_with_static_only_is_safe(self):
         sm = importlib.import_module("scan_mcp")
-        with self.env(True), patch.object(sm, "fetch_npm"), \
+        with self.env(True), patch.object(sm, "fetch_npm", side_effect=old_package_fetch()), \
              patch.object(sm, "run_skillspector", return_value=0), \
              patch.object(sm._dynamic, "run") as run:
             self.assertEqual(self.main(sm, ["scan_mcp.py", "npm", "x", "--no-dynamic"]), 0)
@@ -818,7 +830,7 @@ class WiringTests(unittest.TestCase):
 
     def test_scan_mcp_no_dynamic_keeps_a_static_block(self):
         sm = importlib.import_module("scan_mcp")
-        with self.env(False), patch.object(sm, "fetch_pypi"), \
+        with self.env(False), patch.object(sm, "fetch_pypi", side_effect=old_package_fetch()), \
              patch.object(sm, "run_skillspector", return_value=1), \
              patch.object(sm._dynamic, "run") as run:
             self.assertEqual(self.main(sm, ["scan_mcp.py", "pypi", "x", "--no-dynamic"]), 1)
@@ -841,7 +853,7 @@ class UrlScanTests(unittest.TestCase):
         rs = importlib.import_module("_url_resolver")
         source = rs.ResolvedSource(kind=kind, install_hint=spec, label=spec)
         fetch = "fetch_pypi" if kind == "pypi" else "fetch_npm"
-        with patch.object(su, fetch, return_value=pinned), \
+        with patch.object(su, fetch, side_effect=old_package_fetch(pinned)), \
              patch.object(su, "run_mcp_static", return_value=0), \
              patch.object(su._dynamic, "run", return_value=dynamic_rc) as run, \
              patch.object(su, "offer_locked_mcp_install", return_value=0) as offer, \
