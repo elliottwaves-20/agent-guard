@@ -348,7 +348,8 @@ python "$SKILL_DIR/scripts/scan_mcp.py" remote <url>         # hosted remote MCP
 
 **Package age (always for `pypi` / `npm`, also in `scan_url.py`):** a
 package first published less than 30 days ago (npm `time.created`, PyPI the
-earliest upload over all releases) is a BLOCK with a BLOCK receipt; the
+earliest upload over all releases) is a BLOCK (with a BLOCK receipt when run
+through `scan_url.py`); the
 message names the age and the date to re-scan, and `mcp-npm|mcp-pypi
 --accept "<reason>"` can accept it. Static and dynamic stages still run in
 full. An unreadable age (missing, no time zone, broken, in the future) is NO
