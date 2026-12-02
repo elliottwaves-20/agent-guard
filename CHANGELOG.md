@@ -17,7 +17,10 @@
 - npm/PyPI scans: a registry that cannot be read (network error, broken
   connection, an answer that is not JSON) is now no verdict (exit 2) in
   `scan_mcp.py npm|pypi` and `scan_url.py`; before, it ended in a traceback
-  with exit 1, which callers read as a finding.
+  with exit 1, which callers read as a finding. In a marketplace scan, a
+  refusal inside one candidate (registry unreadable, version or hash mismatch)
+  now ends only that candidate, so an earlier candidate's BLOCK still decides
+  the exit code.
 
 ## 0.6.3 - 2026-11-30
 

@@ -536,6 +536,44 @@ class RegistryFetchFailure(unittest.TestCase):
         self.assertIn("NO VERDICT", out)
 
 
+class MarketplaceKeepsEarlierBlock(unittest.TestCase):
+    """A candidate whose registry cannot be read is NO VERDICT for that candidate
+    only: an earlier candidate BLOCK still decides the exit code."""
+
+    def test_registry_failure_of_a_later_candidate_keeps_the_block(self):
+        calls = []
+
+        def fetch(hint, dest, meta=None, **kw):
+            calls.append(hint)
+            if len(calls) == 2:
+                raise urllib.error.URLError("connection refused")
+            meta["archive_sha256"] = "a" * 64
+            meta.update({"first_published": days_ago(5), "latest_published": days_ago(5)})
+            return hint
+
+        def resolve(url, dest):
+            spec = url.rsplit("/", 1)[-1] + "@1.0.0"
+            return resolver.ResolvedSource(kind="npm", install_hint=spec, label=spec)
+
+        source = resolver.ResolvedSource(
+            kind="catalog", label="m",
+            source_urls=["https://www.npmjs.com/package/one", "https://www.npmjs.com/package/two"])
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, \
+                patch.dict(skillspector.USER_CONFIG, {"mcp": {"install_dir": d}}), \
+                patch.object(scan_url, "resolve_url", side_effect=resolve), \
+                patch.object(scan_url, "fetch_npm", side_effect=fetch), \
+                patch.object(scan_mcp, "utc_now", return_value=NOW), \
+                patch.object(scan_url, "run_mcp_static", return_value=0), \
+                patch.object(scan_url._dynamic, "run", return_value=0), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = scan_url.scan_marketplace_candidates(source, sandbox=False,
+                                                      max_candidates=5, dry_run=True)
+        self.assertEqual(len(calls), 2, out.getvalue())
+        self.assertEqual(rc, 1, out.getvalue())
+        self.assertIn("NO VERDICT", out.getvalue())
+
+
 class YoungFakeNet:
     """Registry answers in the live shapes (see NetworkShapeContract in
     test_scan_hint_roundtrip) for a package first published 10 days before NOW."""

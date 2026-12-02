@@ -626,7 +626,14 @@ def scan_candidate_source_url(url: str) -> int:
         except FetchError as e:
             print(f"[NO VERDICT] candidate fetch failed: {e}")
             return 2
-        return scan_resolved(source, "auto", dry_run=True)
+        try:
+            return scan_resolved(source, "auto", dry_run=True)
+        except SystemExit as e:
+            # A refusal inside one candidate (registry unreadable, version or hash
+            # mismatch) ends that candidate only, so an earlier BLOCK still counts.
+            rc = e.code if e.code in (1, 2) else 2
+            print(f"[{'BLOCK' if rc == 1 else 'NO VERDICT'}] candidate scan stopped (exit {rc}).")
+            return rc
 
 
 def scan_install_command(command: str, sandbox: bool, dry_run: bool) -> int:

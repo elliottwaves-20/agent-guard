@@ -356,7 +356,8 @@ full. An unreadable age (missing, no time zone, broken, in the future) is NO
 VERDICT without a receipt. No exceptions, no option; `--no-dynamic` and
 `AGENT_GUARD_STATIC_ONLY=1` keep it; Git sources and skills have none. A
 registry that cannot be read at all (network error, not JSON) is NO VERDICT
-(exit 2) before any stage runs.
+(exit 2) before any stage runs; in a marketplace scan it ends only that
+candidate, and an earlier candidate's BLOCK still counts.
 
 **Stage 1b (default for `pypi` / `npm`, needs Docker):** the package is
 installed and imported inside OpenSSF package-analysis (gVisor) and its
