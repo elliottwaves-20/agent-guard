@@ -94,11 +94,22 @@ class AgeVerdict(unittest.TestCase):
 
     def test_unreadable_age_is_no_verdict(self):
         for meta in ({}, {"age_error": "the npm registry document has no time.created"},
-                     {"first_published": days_ago(100)}):
+                     {"first_published": days_ago(100)}, {"latest_published": days_ago(100)}):
             with self.subTest(meta=meta):
                 rc, out = age_of(meta)
                 self.assertEqual(rc, 2, out)
                 self.assertIn("NO VERDICT", out)
+
+    def test_published_this_instant_is_a_block_not_a_future_date(self):
+        rc, out = age_of({"first_published": NOW, "latest_published": NOW})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("first published 0 days ago", out)
+
+    def test_a_recorded_age_error_wins_over_recorded_dates(self):
+        rc, out = age_of({"age_error": "broken release list",
+                          "first_published": days_ago(400), "latest_published": days_ago(3)})
+        self.assertEqual(rc, 2, out)
+        self.assertIn("broken release list", out)
 
     def test_a_publication_in_the_future_is_no_verdict(self):
         rc, out = age_of({"first_published": days_ago(100),
@@ -122,9 +133,15 @@ class RegistryTimes(unittest.TestCase):
         self.assertEqual(first.utcoffset(), timedelta(0))
         self.assertEqual(latest, first)
 
+    def test_npm_reads_created_not_modified_or_a_version_time(self):
+        doc = npm_doc(iso(days_ago(400)))
+        doc["time"].update({"modified": iso(days_ago(2)), "1.0.0": iso(days_ago(2))})
+        self.assertEqual(scan_mcp.npm_published(doc), (days_ago(400), days_ago(400)))
+
     def test_only_the_registry_timestamp_form_is_accepted(self):
         for good in ("2026-11-02T12:00:00Z", "2026-11-02T12:00:00.123Z",
-                     "2026-11-02T12:00:00.123456Z", "2026-11-02T14:00:00+02:00"):
+                     "2026-11-02T12:00:00.123456Z", "2026-11-02T14:00:00+02:00",
+                     "2026-11-02T07:00:00-05:00", "2026-11-02T12:00:00+23:59"):
             with self.subTest(good=good):
                 self.assertEqual(scan_mcp.npm_published(npm_doc(good))[0].year, 2026)
         for odd in ("20200101T000000Z", "2020-W01-1T00:00Z", "2020-01-01 00:00:00Z",
@@ -132,7 +149,8 @@ class RegistryTimes(unittest.TestCase):
                     "2020-01-01T00:00:00+05", "2020-01-01T00:00:00+0000",
                     "2020-01-01T00:00:00.1234567Z", " 2020-01-01T00:00:00Z",
                     "2020-01-01T00:00:00+00:99", "2020-01-01T00:00:00+00:60",
-                    "2020-01-01T00:00:00+24:00", "2020-01-01T00:00:00-99:00"):
+                    "2020-01-01T00:00:00+24:00", "2020-01-01T00:00:00-99:00",
+                    "٢٠٢٦-01-01T00:00:00Z"):
             with self.subTest(odd=odd), self.assertRaises(ValueError):
                 scan_mcp.npm_published(npm_doc(odd))
 
@@ -151,13 +169,20 @@ class RegistryTimes(unittest.TestCase):
         self.assertEqual(first, days_ago(400))
         self.assertEqual(latest, days_ago(5))
 
+    def test_pypi_earliest_upload_need_not_be_listed_first(self):
+        # The JSON API orders releases by version string, not by upload time.
+        info = pypi_info({"1.0.0": [pypi_file(iso(days_ago(5))), pypi_file(iso(days_ago(6)))],
+                          "10.0": [pypi_file(iso(days_ago(1)))],
+                          "2.0": [pypi_file(iso(days_ago(7))), pypi_file(iso(days_ago(400)))]})
+        self.assertEqual(scan_mcp.pypi_published(info), (days_ago(400), days_ago(1)))
+
     def test_pypi_skips_versions_whose_files_were_deleted(self):
         info = pypi_info({"0.1": [], "1.0.0": [pypi_file(iso(days_ago(40)))]})
         self.assertEqual(scan_mcp.pypi_published(info)[0], days_ago(40))
 
     def test_pypi_without_any_upload_date_raises(self):
         for releases in ({}, {"0.1": [], "1.0.0": []}):
-            with self.subTest(releases=releases), self.assertRaises(ValueError):
+            with self.subTest(releases=releases),                     self.assertRaisesRegex(ValueError, "no upload date"):
                 scan_mcp.pypi_published(pypi_info(releases))
         with self.assertRaises(ValueError):
             scan_mcp.pypi_published({"info": {}})
@@ -343,6 +368,18 @@ class ScanUrlStages(unittest.TestCase):
         rc, out, run, offer = self.scan("pypi", age=self.old(), dynamic=False, static_only=True)
         self.assertEqual(rc, 0, out)
 
+    def test_young_block_beside_a_skipped_dynamic_stage_is_visible_without_receipt(self):
+        # static 0, age 1, dynamic 2 (--no-dynamic without AGENT_GUARD_STATIC_ONLY=1):
+        # the BLOCK shows, but a stage without a verdict leaves no receipt to accept.
+        for kind in ("npm", "pypi"):
+            with self.subTest(kind=kind):
+                rc, out, run, offer = self.scan(kind, age=self.young(), dynamic=False)
+                self.assertEqual(rc, 1, out)
+                run.assert_not_called()
+                offer.assert_not_called()
+                self.assertIn("first published 29 days ago", out)
+                self.assertIsNone(self.receipt(kind))
+
     def test_skills_and_git_sources_have_no_age_stage(self):
         with tempfile.TemporaryDirectory() as d:
             skill = Path(d) / "s"
@@ -418,6 +455,130 @@ class ScanMcpDirect(unittest.TestCase):
             "first_published": days_ago(1), "latest_published": days_ago(1)}, static_only=True)
         self.assertEqual(rc, 1, out)
         run.assert_not_called()
+
+    def test_young_block_beside_a_skipped_dynamic_stage_stays_visible(self):
+        for mode in ("npm", "pypi"):
+            with self.subTest(mode=mode):
+                rc, out, run = self.main(["scan_mcp.py", mode, "x", "--no-dynamic"], age={
+                    "first_published": days_ago(1), "latest_published": days_ago(1)})
+                self.assertEqual(rc, 1, out)
+                run.assert_not_called()
+                self.assertIn("first published 1 days ago", out)
+                self.assertIn("NO VERDICT", out)
+
+
+class YoungFakeNet:
+    """Registry answers in the live shapes (see NetworkShapeContract in
+    test_scan_hint_roundtrip) for a package first published 10 days before NOW."""
+
+    def __init__(self):
+        from tests.test_scan_hint_roundtrip import npm_tarball, pure_wheel
+        self.npm = npm_tarball()
+        self.wheel = pure_wheel()
+
+    def json(self, url):
+        import base64
+        import hashlib
+        if url == "https://registry.npmjs.org/young-srv":
+            integrity = "sha512-" + base64.b64encode(hashlib.sha512(self.npm).digest()).decode()
+            return {"dist-tags": {"latest": "1.2.3"},
+                    "time": {"created": iso(days_ago(10)), "modified": iso(days_ago(8)),
+                             "1.2.3": iso(days_ago(8))},
+                    "versions": {"1.2.3": {"dist": {
+                        "tarball": "https://registry.npmjs.org/young-srv/-/young-srv-1.2.3.tgz",
+                        "integrity": integrity}}}}
+        if url == "https://pypi.org/pypi/young-srv/json":
+            return {"info": {"version": "1.2.3"}, "releases": {"1.2.3": [{
+                "packagetype": "bdist_wheel", "url": "https://files.example/young.whl",
+                "filename": "young_srv-1.2.3-py3-none-any.whl",
+                "upload_time_iso_8601": iso(days_ago(10)).replace("Z", "000Z"),
+                "digests": {"sha256": hashlib.sha256(self.wheel).hexdigest()}}]}}
+        raise AssertionError(f"unexpected JSON fetch {url}")
+
+    def bytes(self, url):
+        if url.endswith(".tgz"):
+            return self.npm
+        if url.endswith(".whl"):
+            return self.wheel
+        raise AssertionError(f"unexpected download {url}")
+
+
+@unittest.skipUnless(os.environ.get("AGENT_GUARD_INTEGRATION") == "1",
+                     "set AGENT_GUARD_INTEGRATION=1 to run the seam with the installed SkillSpector")
+class YoungPackageSeam(unittest.TestCase):
+    """Seam without a fetcher stand-in: fake registry answers and a fixed clock
+    go through the real fetch_npm/fetch_pypi, the real static scan and receipt
+    writer of scan_url.main(); the real installer then reads that receipt.
+    Static-only (--no-dynamic, AGENT_GUARD_STATIC_ONLY=1): no Docker, no LLM."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "mcp"
+        self.net = YoungFakeNet()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def config(self):
+        return patch.dict(skillspector.USER_CONFIG, {"mcp": {"install_dir": str(self.root)}})
+
+    def scan_url_main(self, url) -> tuple[int, str]:
+        out = io.StringIO()
+        with patch.dict(os.environ, {"AGENT_GUARD_STATIC_ONLY": "1"}):
+            llm = dict(zip(("PROVIDER", "LLM_READY", "LLM_REASON"), skillspector.resolve_llm()))
+            llm["LLM_EXPLICIT"] = skillspector._llm_explicit()
+        with patch.object(sys, "argv", ["scan_url.py", url, "--dry-run", "--no-dynamic"]), \
+                patch.dict(os.environ, {"AGENT_GUARD_STATIC_ONLY": "1"}), \
+                patch.multiple(skillspector, **llm), self.config(), \
+                patch.object(scan_mcp, "http_json", self.net.json), \
+                patch.object(scan_mcp, "http_bytes", self.net.bytes), \
+                patch.object(resolver, "http_bytes", self.net.bytes), \
+                patch.object(scan_mcp, "utc_now", return_value=NOW), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            with self.assertRaises(SystemExit) as ctx:
+                scan_url.main()
+        self.assertNotIn("[LLM:", out.getvalue(), "a unit test must not spend LLM budget")
+        return ctx.exception.code, out.getvalue()
+
+    def installer(self, kind) -> tuple[int, str]:
+        """install_skill.py's own main() up to the receipt check; with --accept
+        the locked install itself would need npm/uv and the network, so that
+        half reads the receipt through the same require_receipt call."""
+        install_skill = importlib.import_module("install_skill")
+        argv = ["install_skill.py", f"mcp-{kind}", "--package", "young-srv",
+                "--version", "1.2.3", "--dry-run"]
+        err = io.StringIO()
+        with patch.object(sys, "argv", argv), self.config(), \
+                patch.dict(os.environ, {"AGENT_GUARD_STATIC_ONLY": "1"}), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as ctx:
+                install_skill.main()
+        return ctx.exception.code, err.getvalue()
+
+    def assert_young_block(self, kind, url, archive):
+        import hashlib
+        code, out = self.scan_url_main(url)
+        self.assertEqual(code, 1, out)
+        self.assertIn("first published 10 days ago", out)
+        self.assertIn("re-scan on or after 2026-12-22", out)
+        self.assertEqual(out.count("[BLOCK]"), 1, out)  # only the age stage blocks
+        code, err = self.installer(kind)
+        self.assertEqual(code, 1, err)
+        self.assertIn("BLOCK", err)
+        with patch.dict(os.environ, {"AGENT_GUARD_STATIC_ONLY": "1"}):
+            receipt, accepted = receipts.require_receipt(self.root, kind, "young-srv", "1.2.3",
+                                                         "new package, reviewed by hand")
+        self.assertEqual(receipt.verdict, "BLOCK")
+        self.assertEqual(accepted["grund"], "new package, reviewed by hand")
+        self.assertEqual(receipt.archive_sha256, hashlib.sha256(archive).hexdigest())
+
+    def test_npm(self):
+        self.assert_young_block("npm", "https://www.npmjs.com/package/young-srv/v/1.2.3",
+                                self.net.npm)
+
+    def test_pypi(self):
+        self.assert_young_block("pypi", "https://pypi.org/project/young-srv/1.2.3",
+                                self.net.wheel)
 
 
 if __name__ == "__main__":
