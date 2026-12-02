@@ -35,7 +35,8 @@ from install_skill import (
 import _dynamic
 import _mcp_locked
 import _mcp_receipts
-from scan_mcp import fetch_npm, fetch_pypi, package_age_verdict, run_remote, run_sandbox
+from scan_mcp import (fetch_npm, fetch_pypi, package_age_verdict, registry_reachable,
+                      run_remote, run_sandbox)
 from scan_mcp import run_skillspector as run_mcp_static
 from scan_skill import find_skill_dirs, scan_catalog
 from scan_skill import run_skillspector as run_skill_static
@@ -730,7 +731,8 @@ def scan_resolved(source: ResolvedSource, kind: str, dry_run: bool,
     if source.kind == "pypi":
         meta: dict = {}
         with tempfile.TemporaryDirectory() as d:
-            pinned = fetch_pypi(source.install_hint, Path(d), meta=meta, wheel=True)
+            with registry_reachable(source.install_hint, "PyPI"):
+                pinned = fetch_pypi(source.install_hint, Path(d), meta=meta, wheel=True)
             static_rc = run_mcp_static(Path(d))
         stages = (static_rc, package_age_verdict(meta), run_dynamic_stage("pypi", pinned, dynamic))
         rc = combine_verdicts(*stages)
@@ -743,7 +745,8 @@ def scan_resolved(source: ResolvedSource, kind: str, dry_run: bool,
     if source.kind == "npm":
         meta = {}
         with tempfile.TemporaryDirectory() as d:
-            pinned = fetch_npm(source.install_hint, Path(d), meta=meta)
+            with registry_reachable(source.install_hint, "npm"):
+                pinned = fetch_npm(source.install_hint, Path(d), meta=meta)
             static_rc = run_mcp_static(Path(d))
         stages = (static_rc, package_age_verdict(meta), run_dynamic_stage("npm", pinned, dynamic))
         rc = combine_verdicts(*stages)

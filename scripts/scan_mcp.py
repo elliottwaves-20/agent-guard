@@ -50,6 +50,7 @@ After a SAFE verdict, install with:
 """
 
 import argparse
+import contextlib
 import hashlib
 import http.client
 import io
@@ -497,6 +498,18 @@ def http_json(url: str) -> dict:
 def http_bytes(url: str) -> bytes:
     with urllib.request.urlopen(url, timeout=60) as r:
         return r.read()
+
+
+@contextlib.contextmanager
+def registry_reachable(spec: str, registry: str):
+    """A registry that cannot be read is no verdict (exit 2), never a finding:
+    network errors, a broken connection and an answer that is not JSON or
+    not UTF-8."""
+    try:
+        yield
+    except (OSError, http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        die(f"NO VERDICT -- could not read {spec} from {registry} "
+            f"({type(exc).__name__}: {exc}). Do NOT install; retry when the registry is reachable.")
 
 
 # -- safe extraction (no path traversal -- CVE-2007-4559) ----------------------
@@ -1374,7 +1387,8 @@ def main():
         with tempfile.TemporaryDirectory() as d:
             dest = Path(d)
             print(f"-- Stage 1: source scan of {args.package} (no execution) --")
-            (fetch_pypi if args.mode == "pypi" else fetch_npm)(args.package, dest, meta=meta)
+            with registry_reachable(args.package, "PyPI" if args.mode == "pypi" else "npm"):
+                (fetch_pypi if args.mode == "pypi" else fetch_npm)(args.package, dest, meta=meta)
             rc = run_skillspector(dest)
         rc = combine_verdicts(rc, package_age_verdict(meta))
         if args.no_dynamic:

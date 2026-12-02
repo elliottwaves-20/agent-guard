@@ -6,6 +6,7 @@ The age stage never short-cuts the static or dynamic stage, so a BLOCK receipt
 only exists for code that was really scanned. Network and clock are fakes.
 """
 import contextlib
+import http.client
 import importlib
 import io
 import json
@@ -13,6 +14,7 @@ import os
 import sys
 import tempfile
 import unittest
+import urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -465,6 +467,73 @@ class ScanMcpDirect(unittest.TestCase):
                 run.assert_not_called()
                 self.assertIn("first published 1 days ago", out)
                 self.assertIn("NO VERDICT", out)
+
+
+class RegistryFetchFailure(unittest.TestCase):
+    """A registry that cannot be read (network down, broken connection, no JSON)
+    is NO VERDICT, exit 2, in both entry points: no stage runs, no receipt."""
+
+    FAILURES = (
+        ("http_json", urllib.error.URLError("connection refused")),
+        ("http_json", http.client.RemoteDisconnected("closed")),
+        ("http_json", json.JSONDecodeError("Expecting value", "", 0)),
+        ("http_json", TimeoutError("timed out")),
+        ("http_json", UnicodeDecodeError("utf-8", bytes([0x80]), 0, 1, "invalid start byte")),
+    )
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "mcp"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_entry(self, entry, kind, helper, exc):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(skillspector.USER_CONFIG, {"mcp": {"install_dir": str(self.root)}}), \
+                patch.object(scan_mcp, helper, side_effect=exc), \
+                patch.object(scan_mcp, "run_skillspector", return_value=0) as static_mcp, \
+                patch.object(scan_url, "run_mcp_static", return_value=0) as static_url, \
+                patch.object(scan_mcp._dynamic, "run", return_value=0) as run, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as ctx:
+                if entry == "scan_url":
+                    spec = "x@1.0.0" if kind == "npm" else "x==1.0.0"
+                    source = resolver.ResolvedSource(kind=kind, install_hint=spec, label=spec)
+                    scan_url.scan_resolved(source, "auto", dry_run=True)
+                else:
+                    with patch.object(sys, "argv", ["scan_mcp.py", kind, "x"]):
+                        scan_mcp.main()
+        static_mcp.assert_not_called()
+        static_url.assert_not_called()
+        run.assert_not_called()
+        return ctx.exception.code, out.getvalue() + err.getvalue()
+
+    def test_unreadable_registry_is_no_verdict_without_receipt(self):
+        for entry in ("scan_url", "scan_mcp"):
+            for kind in ("npm", "pypi"):
+                for helper, exc in self.FAILURES:
+                    with self.subTest(entry=entry, kind=kind, exc=type(exc).__name__):
+                        rc, out = self.run_entry(entry, kind, helper, exc)
+                        self.assertEqual(rc, 2, out)
+                        self.assertIn("NO VERDICT", out)
+                        self.assertFalse(receipts.receipt_path(
+                            self.root, kind, "x", "1.0.0").exists())
+
+    def test_a_failed_download_is_no_verdict_too(self):
+        def registry(url):
+            if "registry.npmjs.org" in url:
+                return {"dist-tags": {"latest": "1.0.0"}, "time": {"created": iso(days_ago(400))},
+                        "versions": {"1.0.0": {"dist": {
+                            "tarball": "https://registry.npmjs.org/x/-/x-1.0.0.tgz",
+                            "integrity": ""}}}}
+            raise AssertionError(url)
+
+        with patch.object(scan_mcp, "http_json", side_effect=registry):
+            rc, out = self.run_entry("scan_mcp", "npm", "http_bytes",
+                                     urllib.error.URLError("reset"))
+        self.assertEqual(rc, 2, out)
+        self.assertIn("NO VERDICT", out)
 
 
 class YoungFakeNet:

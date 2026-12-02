@@ -14,6 +14,10 @@
   zone, broken or in the future) is no verdict without a receipt; a BLOCK from
   the other stages still shows. `--no-dynamic` and `AGENT_GUARD_STATIC_ONLY=1`
   do not skip it.
+- npm/PyPI scans: a registry that cannot be read (network error, broken
+  connection, an answer that is not JSON) is now no verdict (exit 2) in
+  `scan_mcp.py npm|pypi` and `scan_url.py`; before, it ended in a traceback
+  with exit 1, which callers read as a finding.
 
 ## 0.6.3 - 2026-11-30
 
